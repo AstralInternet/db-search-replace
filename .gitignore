@@ -1,0 +1,6 @@
+/dist/
+/tests/tmp/
+.DS_Store
+Thumbs.db
+/test-db-never-commit/
+/documentation/
