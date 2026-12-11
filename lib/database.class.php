@@ -77,12 +77,16 @@ final class Database
 
     /**
      * Open a connection with $creds (see credentials()) through $driver:
-     * 'auto' (mysqli, else pdo_mysql), 'mysqli' or 'pdo'.
+     * 'auto' (mysqli, else pdo_mysql), 'mysqli' or 'pdo', and prepare its
+     * session (prepareSession()).
      *
      * @param array<string, mixed> $creds
+     * @param int $timeout     seconds to connect
+     * @param int $readTimeout seconds one answer of the server may take (a server that
+     *        never answers would otherwise hold this PHP process for a day)
      * @throws DbException|\InvalidArgumentException
      */
-    public static function connect(array $creds, string $driver = 'auto', int $timeout = 10): Connector
+    public static function connect(array $creds, string $driver = 'auto', int $timeout = 10, int $readTimeout = 3600): Connector
     {
         $c      = self::credentials($creds);
         $driver = \strtolower(\trim($driver));
@@ -95,20 +99,69 @@ final class Database
         }
 
         $conn = null;
-        foreach ($order as $d) {
-            if ($d === 'mysqli' && MysqliConnector::available()) {
-                $conn = MysqliConnector::open($c, $timeout);
-                break;
+        try {
+            foreach ($order as $d) {
+                if ($d === 'mysqli' && MysqliConnector::available()) {
+                    $conn = MysqliConnector::open($c, $timeout, $readTimeout);
+                    break;
+                }
+                if ($d === 'pdo' && PdoConnector::available()) {
+                    $conn = PdoConnector::open($c, $timeout, $readTimeout);
+                    break;
+                }
             }
-            if ($d === 'pdo' && PdoConnector::available()) {
-                $conn = PdoConnector::open($c, $timeout);
-                break;
-            }
+        } catch (DbException $e) {
+            throw self::explain($e, $c);
         }
         if ($conn === null) {
             throw new DbException(\count($order) === 1
                 ? 'This PHP does not have the ' . ($order[0] === 'pdo' ? 'pdo_mysql' : 'mysqli') . ' extension.'
                 : 'This PHP has neither mysqli nor pdo_mysql: it cannot reach MySQL.');
+        }
+        try {
+            self::prepareSession($conn);
+        } catch (DbException $e) {
+            $conn->close();
+            throw $e;
+        }
+        return $conn;
+    }
+
+    /**
+     * Make a new connection's session fit for a run:
+     *   - utf8mb4 on both sides, checked: a session in utf8 (3 bytes) or
+     *     latin1 would read every emoji as « ? » and write it back so. PDO
+     *     only names the character set in its handshake, which a server may
+     *     override (init_connect, skip-character-set-client-handshake): SET
+     *     NAMES is sent for it. utf8 is accepted only from a server that does
+     *     not know utf8mb4 (its columns cannot hold more);
+     *   - STRICT_ALL_TABLES added to sql_mode, and longer network timeouts:
+     *     best effort, as a managed server may refuse them.
+     *
+     * @throws DbException the character set cannot be set
+     */
+    public static function prepareSession(Connector $conn): void
+    {
+        if ($conn->driver() !== 'mysqli') {
+            try {
+                $conn->execute('SET NAMES utf8mb4');
+            } catch (DbException $e) {
+                if ($e->errno() !== 1115) {
+                    throw $e;
+                }
+                $conn->execute('SET NAMES utf8');
+            }
+        }
+        $row = $conn->select('SELECT @@character_set_client AS client, @@character_set_connection AS conn, @@character_set_results AS results')[0] ?? [];
+        $set = \array_values(\array_unique(\array_map(static function ($v): string {
+            return \strtolower((string) $v);
+        }, $row)));
+        if ($set !== ['utf8mb4']) {
+            $utf8 = $set !== [] && \array_diff($set, ['utf8', 'utf8mb3']) === [];
+            if (!$utf8 || $conn->select("SHOW CHARACTER SET LIKE 'utf8mb4'") !== []) {
+                throw new DbException('The connection could not be set to utf8mb4 (the server keeps ' . (\implode(', ', $set) ?: 'another character set')
+                    . '): rows rewritten through it would lose their characters (an emoji becomes « ? »). Nothing was read or written.');
+            }
         }
 
         // Best effort: a managed server may refuse these, and its defaults then stand.
@@ -122,7 +175,35 @@ final class Database
                 // Kept going: see above.
             }
         }
-        return $conn;
+    }
+
+    /** True when the session's connection is encrypted (TLS). */
+    public static function encrypted(Connector $conn): bool
+    {
+        try {
+            foreach ($conn->select("SHOW SESSION STATUS LIKE 'Ssl_cipher'") as $row) {
+                if ((string) ($row['Value'] ?? $row['VALUE'] ?? \end($row)) !== '') {
+                    return true;
+                }
+            }
+        } catch (DbException $e) {
+            // Unknown: said as not encrypted.
+        }
+        return false;
+    }
+
+    /**
+     * A connection error made plain about what to do: a server that requires
+     * TLS (3159, Azure, PlanetScale) asks for the TLS option.
+     *
+     * @param array<string, mixed> $c
+     */
+    private static function explain(DbException $e, array $c): DbException
+    {
+        if (empty($c['tls']) && ($e->errno() === 3159 || \stripos($e->getMessage(), 'insecure transport') !== false)) {
+            return new DbException($e->getMessage() . ' This server requires an encrypted connection: tick « Encrypt the connection (TLS) » (command line: --tls).', $e->errno());
+        }
+        return $e;
     }
 
     /** @return string[] the drivers this PHP has, in the order connect() tries them */
@@ -140,20 +221,43 @@ final class Database
 
     /**
      * The credentials as typed, made ready: host (default localhost; « host:port »
-     * and « host:/path/to/socket » are split), port, socket, user, pass, name.
+     * and « host:/path/to/socket » are split), port, socket, user, pass, name,
+     * tls (bool: encrypt the connection) and tlsCa (the path of the CA
+     * certificate that verifies the server; '' to encrypt without verifying).
+     * A persistent connection (« p:host ») is refused: one left open would keep
+     * its transaction and its locks.
      *
      * @param array<string, mixed> $in
-     * @return array{host: string, port: int, socket: string, user: string, pass: string, name: string}
+     * @return array{host: string, port: int, socket: string, user: string, pass: string, name: string, tls: bool, tlsCa: string}
      * @throws \InvalidArgumentException
      */
     public static function credentials(array $in): array
     {
+        foreach (['host', 'port', 'socket', 'name', 'user', 'pass', 'tlsCa'] as $k) {
+            if (isset($in[$k]) && !\is_scalar($in[$k])) {
+                throw new \InvalidArgumentException('The ' . $k . ' must be text.');
+            }
+        }
         $host   = \trim((string) ($in['host'] ?? ''));
         $port   = (int) ($in['port'] ?? 0);
         $socket = \trim((string) ($in['socket'] ?? ''));
         $name   = \trim((string) ($in['name'] ?? ''));
         $user   = (string) ($in['user'] ?? '');
         $pass   = (string) ($in['pass'] ?? '');
+        $tls    = !empty($in['tls']);
+        $tlsCa  = \trim((string) ($in['tlsCa'] ?? ''));
+
+        if (\preg_match('/^p:/i', $host) === 1) {
+            throw new \InvalidArgumentException('« ' . $host . ' » asks for a persistent connection (« p: »): this tool does not use one, as a run it leaves open would keep its locks. Remove « p: » from the host.');
+        }
+        foreach (['host' => [$host, 255], 'socket' => [$socket, 255], 'user' => [$user, 128], 'password' => [$pass, 1024], 'CA certificate path' => [$tlsCa, 1024]] as $what => [$value, $max]) {
+            if (\strlen($value) > $max) {
+                throw new \InvalidArgumentException('The ' . $what . ' is longer than ' . $max . ' bytes.');
+            }
+        }
+        if ($tlsCa !== '') {
+            $tls = true;
+        }
 
         if (\preg_match('/^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/', $host, $m) === 1) {
             $host = $m[1];
@@ -186,7 +290,41 @@ final class Database
         if (\strpbrk($user, "\0\r\n") !== false || \strpos($pass, "\0") !== false) {
             throw new \InvalidArgumentException('The user and the password cannot hold a line break.');
         }
-        return ['host' => $host, 'port' => $port, 'socket' => $socket, 'user' => $user, 'pass' => $pass, 'name' => $name];
+        if (\strpbrk($tlsCa, "\0\r\n") !== false) {
+            throw new \InvalidArgumentException('The CA certificate path cannot hold a line break.');
+        }
+        return [
+            'host'   => $host,
+            'port'   => $port,
+            'socket' => $socket,
+            'user'   => $user,
+            'pass'   => $pass,
+            'name'   => $name,
+            'tls'    => $tls,
+            'tlsCa'  => $tlsCa,
+        ];
+    }
+
+    /**
+     * True when $c reaches a server on this machine: localhost, a 127.*
+     * address, ::1, or a local socket or Windows pipe.
+     *
+     * @param array<string, mixed> $c as credentials() returns them
+     */
+    public static function isLocal(array $c): bool
+    {
+        $host = \strtolower((string) $c['host']);
+        if (!\in_array($host, ['localhost', '::1', '.'], true) && \preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host) !== 1) {
+            return false;
+        }
+        $socket = (string) $c['socket'];
+        if ($socket === '') {
+            return $host !== '.';
+        }
+        // A socket file, or a pipe's name: never a path to any other file.
+        return $host === '.'
+            ? \preg_match('/^[A-Za-z0-9_.-]{1,64}$/', $socket) === 1
+            : \preg_match('#^/[A-Za-z0-9_./-]+\.sock$#', $socket) === 1 && \strpos($socket, '..') === false;
     }
 
     /** The current database's name ('' when none was chosen). */
@@ -261,6 +399,45 @@ final class Database
             return \strlen($value) - (int) \preg_match_all('/[\x80-\xBF]/', $value);
         }
         return \in_array($column['charset'], self::SINGLE_BYTE_CHARSETS, true) ? \strlen($value) : null;
+    }
+
+    /**
+     * Bytes of MySQL's latin1 (which is cp1252, its five unassigned bytes
+     * kept as the C1 controls) as UTF-8. No mbstring needed.
+     */
+    public static function cp1252ToUtf8(string $bytes): string
+    {
+        return \strtr($bytes, self::cp1252Map());
+    }
+
+    /** UTF-8 text as MySQL latin1 bytes; null when a character has no latin1 byte or the text is not UTF-8. */
+    public static function utf8ToCp1252(string $text): ?string
+    {
+        if (\preg_match('//u', $text) !== 1) {
+            return null;
+        }
+        $bytes = \strtr($text, \array_flip(self::cp1252Map()));
+        return self::cp1252ToUtf8($bytes) === $text ? $bytes : null;
+    }
+
+    /** @return array<string, string> each byte 0x80-0xFF => its character in UTF-8 */
+    private static function cp1252Map(): array
+    {
+        static $map = null;
+        if ($map === null) {
+            $map  = [];
+            $high = [
+                0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+                0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+            ];
+            for ($b = 0x80; $b <= 0xFF; $b++) {
+                $cp      = $b < 0xA0 ? $high[$b - 0x80] : $b;
+                $map[\chr($b)] = $cp < 0x800
+                    ? \chr(0xC0 | ($cp >> 6)) . \chr(0x80 | ($cp & 0x3F))
+                    : \chr(0xE0 | ($cp >> 12)) . \chr(0x80 | (($cp >> 6) & 0x3F)) . \chr(0x80 | ($cp & 0x3F));
+            }
+        }
+        return $map;
     }
 
     /** True for a name MySQL could hold: 1 to 64 bytes, no NUL. */

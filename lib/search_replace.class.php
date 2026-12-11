@@ -40,7 +40,7 @@ namespace Astral360\SearchReplace;
 final class SearchReplace
 {
     /** The tool's version. */
-    public const VERSION = '0.8.0';
+    public const VERSION = '0.9.0';
 
     /** The tool's name. */
     public const NAME = 'DB Search & Replace';
@@ -243,6 +243,23 @@ final class SearchReplace
             if ($rows === []) {
                 break;
             }
+            $last = $rows[\count($rows) - 1];
+            $next = [];
+            foreach ($pk as $p) {
+                $next[] = (string) ($last[$p] ?? '');
+            }
+            // The next page starts after the last key of this one: a page that
+            // does not move on would be read again and again (a key MySQL does
+            // not give back as it compares it).
+            if ($key !== null && $next === $key) {
+                $report->fatal(\sprintf(
+                    'The rows of table « %s » do not move on by their key (%s): after %s, MySQL gave the same key again. The run stopped there rather than read the same rows again.',
+                    $name,
+                    \implode(', ', $pk),
+                    self::describeKey(\array_combine($pk, $key) ?: [])
+                ));
+                return ['done' => false, 'key' => $key];
+            }
 
             $page = $report->blank();
             if (!$this->dryRun) {
@@ -277,12 +294,7 @@ final class SearchReplace
                 return ['done' => false, 'key' => $key];
             }
             $report->merge($page);
-
-            $last = $rows[\count($rows) - 1];
-            $key  = [];
-            foreach ($pk as $p) {
-                $key[] = (string) ($last[$p] ?? '');
-            }
+            $key = $next;
             if ($progress !== null) {
                 $progress($name, (array) $report->tableStats($name));
             }
@@ -355,7 +367,7 @@ final class SearchReplace
             if (!\is_string($current) || $current === '') {
                 continue;
             }
-            $r = ValueReplacer::replace($current, $colPairs);
+            $r = ValueReplacer::replaceIn($current, $colPairs, $columns[$col]['mode'] === 'bytes' ? (string) $columns[$col]['charset'] : '');
             if ($r['unsafe']) {
                 $page->unsafe($table, $col, self::describeKey($keyValues), $r['shape']);
             }
@@ -468,8 +480,19 @@ final class SearchReplace
         [$ascii, $dropped] = $this->pairs->asciiOnly();
         $out   = [];
         $other = [];
+        $hosts = $this->pairs->hostPairs();
         foreach ($columns as $col => $c) {
             $col = (string) $col;
+            // WordPress multisite finds a site by the bare host in wp_blogs.domain
+            // and wp_site.domain: in the Domain mode, those take the host itself.
+            if ($hosts !== null && \strtolower($col) === 'domain' && \preg_match('/(^|_)(blogs|site)$/i', $table) === 1) {
+                $out[$col] = $hosts;
+                $settings = (array) $this->pairs->domainSettings();
+                $report->warn($table . '.' . $col . ': a value that is the old domain (« ' . $settings['old'] . ' », its www.'
+                    . (!empty($settings['subdomains']) ? ' or one of its subdomains' : '')
+                    . ') becomes the new one: the domain column of a WordPress multisite.');
+                continue;
+            }
             if ($c['mode'] !== 'bytes' || $c['charset'] === 'binary') {
                 $out[$col] = $this->pairs;
                 continue;
@@ -516,9 +539,27 @@ final class SearchReplace
     {
         $parts = [];
         foreach ($keyValues as $p => $v) {
-            $v       = \preg_match('//u', $v) === 1 ? $v : '0x' . \bin2hex(\substr($v, 0, 20));
-            $parts[] = $p . '=' . (\strlen($v) > 40 ? Preview::cut($v, 0, 40, true) . '…' : $v);
+            $parts[] = $p . '=' . self::describeValue((string) $v);
         }
         return $parts === [] ? '(no key)' : \implode(', ', $parts);
+    }
+
+    /**
+     * Key values for the eye, « 42, x »: each cut at 40 bytes, a binary one in hex.
+     *
+     * @param array<int, string> $values
+     */
+    public static function describeValues(array $values): string
+    {
+        return \implode(', ', \array_map(static function ($v): string {
+            return self::describeValue((string) $v);
+        }, $values));
+    }
+
+    /** One key value for the eye. */
+    private static function describeValue(string $v): string
+    {
+        $v = \preg_match('//u', $v) === 1 ? $v : '0x' . \bin2hex(\substr($v, 0, 20));
+        return \strlen($v) > 40 ? Preview::cut($v, 0, 40, true) . '…' : $v;
     }
 }

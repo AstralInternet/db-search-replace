@@ -17,6 +17,10 @@ declare(strict_types=1);
 
 namespace Astral360\SearchReplace;
 
+if (\PHP_SAPI !== 'cli') {
+    exit;
+}
+
 require __DIR__ . '/../lib/autoload.php';
 
 \error_reporting(-1);
@@ -48,7 +52,7 @@ function throws(callable $fn): string
     return '';
 }
 
-$dom = new Pairs(DomainVariants::generate('old.com', 'new.com')['pairs']);
+$dom = Pairs::domain(DomainVariants::generate('old.com', 'new.com'));
 $rep = static function (string $v, ?Pairs $p = null) use ($dom): array {
     return ValueReplacer::replace($v, $p ?? $dom);
 };
@@ -209,8 +213,9 @@ check('an empty key', $r['value'] === '{"":"https://new.com"}', $r['value']);
 
 // ---------------------------------------------------------------------------
 echo "DomainVariants\n";
-$g = DomainVariants::generate('https://www.Old.com/blog', 'new.com');
-check('normalized: no scheme, no www, no path, lower case', $g['old'] === 'old.com' && $g['new'] === 'new.com');
+$g = DomainVariants::generate('https://www.Old.com/', 'new.com');
+check('normalized: no scheme, no www, no trailing slash, lower case', $g['old'] === 'old.com' && $g['new'] === 'new.com');
+check('a path is refused (DATA-13), the Text mode is named', \strpos(throws(static function (): void { DomainVariants::generate('http://localhost/mysite/', 'mysite.com'); }), 'Text mode') !== false);
 check('six pairs, www before apex, http becomes https', \count($g['pairs']) === 6 && $g['pairs'][0] === ['https://www.old.com', 'https://www.new.com'] && $g['pairs'][4] === ['http://old.com', 'https://new.com']);
 $g = DomainVariants::generate('old.com', 'new.com', false, 'www');
 check('no forced https, forced www', $g['pairs'][1] === ['http://www.old.com', 'http://www.new.com'] && $g['pairs'][3] === ['https://old.com', 'https://www.new.com']);
@@ -325,6 +330,229 @@ $ans = \json_decode((string) \ob_get_clean(), true);
 check('a call without a body says so', \is_array($ans) && $ans['ok'] === false && \strpos($ans['error'], 'could not be read') !== false);
 $env = $app->environment();
 check('environment: name, version, drivers, reasons', $env['version'] === SearchReplace::VERSION && \is_array($env['drivers']) && isset($env['reasons']['no_primary_key']));
+
+// ---------------------------------------------------------------------------
+// What the audit of December 2026 found, each checked so it stays fixed.
+$domain = static function (string $from, string $to, array $more = []): Pairs {
+    return Pairs::fromInput(['mode' => 'domain', 'domainFrom' => $from, 'domainTo' => $to] + $more);
+};
+$value = static function (string $v, Pairs $p): string {
+    return ValueReplacer::replace($v, $p)['value'];
+};
+
+echo "Audit: the Domain mode (DATA-01, DATA-04, DATA-05, DATA-06, DATA-13)\n";
+$au = $domain('old.com', 'old.com.au');
+check('old.com → old.com.au: applied once (not old.com.au.au)', $value('https://old.com/x', $au) === 'https://old.com.au/x', $value('https://old.com/x', $au));
+check('  and running it twice changes nothing: idempotent', $au->idempotent() && $value('https://old.com.au/x', $au) === 'https://old.com.au/x');
+check('old.co → old.com: an URL already on old.com is left (not old.comm)', $value('https://old.co/a https://old.com/b', $domain('old.co', 'old.com')) === 'https://old.com/a https://old.com/b');
+check('example.com → example.com.local, never www.: once', $value('https://www.example.com/x', $domain('example.com', 'example.com.local', ['www' => 'apex'])) === 'https://example.com.local/x');
+check('localhost → localhost:8080: once', $value('http://localhost/wp', $domain('localhost', 'localhost:8080')) === 'https://localhost:8080/wp');
+$r = ValueReplacer::replace(\serialize(['u' => 'https://old.com/x']), $au);
+check('  in a serialized value, its length counted once', \unserialize($r['value']) === ['u' => 'https://old.com.au/x'], $r['value']);
+$acme = $domain('acme.com', 'acme-global.com');
+check('a longer host that starts like the old one is left: .com.au, .com.s3…, -shop', $value('https://acme.com.au/ https://acme.com.s3.amazonaws.com/a https://acme.com-shop.net/', $acme) === 'https://acme.com.au/ https://acme.com.s3.amazonaws.com/a https://acme.com-shop.net/');
+check('  the host itself, with a path, a port, a query, a quote or a final dot: changed', $value('https://acme.com/ https://acme.com:8080/ https://acme.com?x "//acme.com" https://acme.com.', $acme) === 'https://acme-global.com/ https://acme-global.com:8080/ https://acme-global.com?x "//acme-global.com" https://acme-global.com.');
+check('brand.co → brand.io leaves brand.com', $value('https://brand.com/ https://brand.co/', $domain('brand.co', 'brand.io')) === 'https://brand.com/ https://brand.io/');
+check('JSON-escaped URLs, with the same boundary', $value('{"a":"https:\/\/old.com\/p","b":"https:\/\/old.com.au\/"}', $domain('old.com', 'new.com')) === '{"a":"https:\/\/new.com\/p","b":"https:\/\/old.com.au\/"}');
+$idn = '<!-- wp:navigation-link {"url":"https://xn\u002d\u002dbcher-kva.de/kontakt/"} -->';
+check('a punycode host in a WordPress block attribute (\u002d\u002d)', $value($idn, $domain('xn--bcher-kva.de', 'new.com')) === '<!-- wp:navigation-link {"url":"https://new.com/kontakt/"} -->', $value($idn, $domain('xn--bcher-kva.de', 'new.com')));
+$amp = new Pairs([['https://old.com/?p=1&lang=fr', 'https://new.com/fr']]);
+check('a Text search holding « & » in a block attribute (\u0026)', $value('<!-- wp:x {"u":"https://old.com/?p=1\u0026lang=fr"} -->', $amp) === '<!-- wp:x {"u":"https://new.com/fr"} -->');
+$sub = $domain('old.com', 'new.com', ['subdomains' => true]);
+check('subdomains: https://shop.old.com → https://shop.new.com, www kept, gold.com left', $value('https://shop.old.com/ //cdn.old.com/x https://www.old.com/ gold.com', $sub) === 'https://shop.new.com/ //cdn.new.com/x https://www.new.com/ gold.com');
+check('  without the option, a subdomain is left', $value('https://shop.old.com/', $domain('old.com', 'new.com')) === 'https://shop.old.com/');
+$hosts = $sub->hostPairs();
+check('hostPairs: a bare host (wp_blogs.domain) becomes the new one', $hosts !== null && $value('old.com', $hosts) === 'new.com' && $value('www.old.com', $hosts) === 'www.new.com' && $value('shop.old.com', $hosts) === 'shop.new.com');
+check('  but not another host, nor a longer text', $hosts !== null && $value('gold.com', $hosts) === 'gold.com' && $value('old.com.au', $hosts) === 'old.com.au' && $value('see old.com', $hosts) === 'see old.com');
+check('a path typed in the new domain too: refused', \strpos(throws(static function (): void { DomainVariants::generate('old.com', 'new.com/blog'); }), 'path') !== false);
+check('a new domain typed with www. without « Always www. »: refused, the option named', \strpos(throws(static function (): void { DomainVariants::generate('old.com', 'www.new.com'); }), 'Always www.') !== false);
+check('  with « Always www. »: fine', \count(DomainVariants::generate('old.com', 'www.new.com', true, 'www')['pairs']) === 6);
+check('« www.com » is a host, not www. + com', DomainVariants::normalize('www.com') === 'www.com' && DomainVariants::normalize('https://www.old.com/') === 'old.com');
+
+echo "Audit: JSON escapes and replacements (DATA-02, DATA-03)\n";
+$r = ValueReplacer::replace('{"url":"https:\/\/site.com\/blog\/post"}', new Pairs([['/blog', '']]));
+check('« /blog » → « »: the escaped form whole, never inside « \/ »', $r['value'] === '{"url":"https:\/\/site.com\/post"}' && \json_decode($r['value'], true)['url'] === 'https://site.com/post', $r['value']);
+$r = ValueReplacer::replace('{"t":"Shareholders\u2019 Annual 2019 Annual"}', new Pairs([['2019 Annual', '2020 Annual']]));
+check('a search never starts inside \u2019', \json_decode($r['value'], true)['t'] === 'Shareholders’ Annual 2020 Annual', $r['value']);
+$r = ValueReplacer::replace('{"a":"line\news news"}', new Pairs([['news', 'blog']]));
+check('nor inside \n', \json_decode($r['value'], true)['a'] === "line\news blog", $r['value']);
+$r = ValueReplacer::replace('see https:\/\/site.com\/blog\/post', new Pairs([['/blog', '']]));
+check('plain text holding escaped JSON: the same', $r['value'] === 'see https:\/\/site.com\/post', $r['value']);
+$r = ValueReplacer::replace('C:\news and news', new Pairs([['news', 'blog']]));
+check('plain text: a backslash of a Windows path is its own character', $r['value'] === 'C:\blog and blog', $r['value']);
+foreach ([
+    ['<span class="brand">Acme Corp</span>', 'a quote'],
+    ["Acme\nCorp", 'a line break'],
+    ['C:\Acme', 'a backslash'],
+] as [$to, $what]) {
+    $r = ValueReplacer::replace('{"t":"Welcome to Acme Corp"}', new Pairs([['Acme Corp', $to]]));
+    check('a replacement holding ' . $what . ': applied to JSON, escaped', $r['modified'] && \json_decode($r['value'], true)['t'] === 'Welcome to ' . $to, $r['value']);
+}
+$r = ValueReplacer::replace('{"u":"https:\/\/old.com"}', new Pairs([['https://old.com', 'https://new.com/a']]));
+check('the replacement in the document\'s escaping (slashes escaped)', $r['value'] === '{"u":"https:\/\/new.com\/a"}', $r['value']);
+
+echo "Audit: keys (DATA-07, DATA-08)\n";
+$https = $domain('site.com', 'site.com');
+$r = ValueReplacer::replace('{"http:\/\/site.com\/logo.png":{"w":100},"https:\/\/site.com\/logo.png":{"w":120}}', $https);
+check('JSON: two keys made one by a rewrite: left, listed', !$r['modified'] && $r['unsafe'] && $r['shape'] === 'key-collision', \json_encode($r) ?: '');
+$r = ValueReplacer::replace(\serialize(['http://site.com/x' => 1, 'https://site.com/x' => 2]), $domain('site.com', 'site.com', ['keys' => true]));
+check('serialized, keys rewritten: the same', !$r['modified'] && $r['shape'] === 'key-collision');
+$r = ValueReplacer::replace('a:2:{i:1;s:1:"A";s:2:"1x";s:1:"B";}', new Pairs([['1x', '1']], false, true));
+check('  « 1x » → « 1 » meets the int key 1', $r['shape'] === 'key-collision');
+$r = ValueReplacer::replace('a:2:{s:1:"a";i:1;s:1:"b";i:2;}', new Pairs([['a', 'c']], false, true));
+check('  distinct keys after the rewrite: rewritten', $r['modified'] && \unserialize($r['value']) === ['c' => 1, 'b' => 2], $r['value']);
+$priv = 'O:11:"Acme_Widget":1:{s:18:"' . "\0Acme_Widget\0" . 'title";s:4:"Acme";}';
+$r = ValueReplacer::replace($priv, new Pairs([['Acme', 'Nova']], false, true));
+check('a private property: its « \0Class\0 » is never rewritten', \strpos($r['value'], "s:18:\"\0Acme_Widget\0title\";s:4:\"Nova\"") !== false, \json_encode($r['value']) ?: '');
+$r = ValueReplacer::replace('O:8:"stdClass":1:{s:3:"url";s:1:"x";}', new Pairs([['url', '']], false, true));
+check('a property name that would become empty: kept, listed', !$r['modified'] && $r['unsafe'] && $r['shape'] === 'serialized-key');
+$r = ValueReplacer::replace('O:11:"Acme_Widget":1:{s:18:"' . "\0Acme_Widget\0" . 'title";s:1:"x";}', new Pairs([['Acme', 'Nova']]));
+check('keys kept: a search only in the « \0Class\0 » of a key is not reported', !$r['unsafe'] && $r['shape'] === 'serialized');
+
+echo "Audit: JSON that PHP refuses, JSON strings (DATA-09, DATA-10)\n";
+$deep = \str_repeat('[', 600) . '"https://old.com"' . \str_repeat(']', 600);
+$r = $rep($deep);
+check('JSON deeper than 512: left and listed, never rewritten as text', $r['value'] === $deep && $r['unsafe'] && $r['shape'] === 'json-unsafe');
+$r = $rep('{"a":"\ud83d x https://old.com"}');
+check('a lone surrogate: the same', !$r['modified'] && $r['unsafe'] && $r['shape'] === 'json-unsafe');
+$r = ValueReplacer::replace('{"\u0000*\u0000title":"Acme Corp"}', new Pairs([['Acme Corp', 'Acme "Best" Corp']]));
+check('a key starting with \u0000: still JSON, rewritten as JSON', $r['shape'] === 'json' && \json_decode($r['value'], true) === ["\0*\0title" => 'Acme "Best" Corp'], $r['value']);
+$bom = "\xEF\xBB\xBF" . \json_encode(['opt' => \serialize(['u' => 'https://old.com'])]);
+$r = $rep($bom);
+check('a byte order mark: kept, the JSON read through it', \strncmp($r['value'], "\xEF\xBB\xBF", 3) === 0 && \unserialize(\json_decode(\substr($r['value'], 3), true)['opt']) === ['u' => 'https://new.com'], \json_encode($r['value']) ?: '');
+$r = ValueReplacer::replace("{\"n\":2023,\"s\":\"caf\xE9 2023\"}", new Pairs([['2023', '2024']]));
+check('latin1 bytes in a JSON document: its numbers never touched', \strpos($r['value'], '"n":2023') !== false, \bin2hex($r['value']));
+$r = ValueReplacer::replace("{\"name\":\"caf\xE9\",\"u\":\"https://old.com\"}", $dom);
+check('  its strings still rewritten as text', $r['modified'] && $r['value'] === "{\"name\":\"caf\xE9\",\"u\":\"https://new.com\"}", \bin2hex($r['value']));
+$str = (string) \json_encode(\serialize(['url' => 'http://old.com/page']));
+$r = $rep($str);
+check('a JSON string holding a serialized value: its lengths counted again', $r['shape'] === 'json' && \unserialize((string) \json_decode($r['value'])) === ['url' => 'https://new.com/page'], $r['value']);
+$r = $rep(\serialize(['cache' => $str]));
+$back = \unserialize($r['value']);
+check('  the same nested in a serialized value', \is_array($back) && \unserialize((string) \json_decode($back['cache'])) === ['url' => 'https://new.com/page'], $r['value']);
+
+echo "Audit: character sets (DATA-11)\n";
+check('cp1252 to UTF-8 and back (€, é, the C1 bytes)', Database::cp1252ToUtf8("\x80\xE9\x81") === "€é\u{81}" && Database::utf8ToCp1252("€é\u{81}") === "\x80\xE9\x81");
+check('  a character latin1 has not: null', Database::utf8ToCp1252('中') === null);
+$latin = 'a:1:{s:4:"name";s:21:"' . "caf\xE9" . ' https://old.com";}';
+$r = ValueReplacer::replaceIn($latin, $dom, 'latin1');
+check('latin1 written through a UTF-8 connection: read as the application reads it', $r['modified'] && !$r['unsafe'] && $r['value'] === 'a:1:{s:4:"name";s:21:"' . "caf\xE9" . ' https://new.com";}', \bin2hex($r['value']));
+check('  a value written through a latin1 connection: as before', ValueReplacer::replaceIn('a:1:{s:4:"name";s:20:"' . "caf\xE9" . ' https://old.com";}', $dom, 'latin1')['value'] === 'a:1:{s:4:"name";s:20:"' . "caf\xE9" . ' https://new.com";}');
+check('  a UTF-8 column is never read so', ValueReplacer::replaceIn($latin, $dom, '')['shape'] === 'serialized-unreadable');
+
+echo "Audit: what the page accepts (SEC-02, SEC-03, SEC-06, SEC-07, SEC-08)\n";
+check('more than ' . Pairs::MAX_PAIRS . ' pairs: refused', throws(static function (): void { new Pairs(\array_fill(0, Pairs::MAX_PAIRS + 1, ['a', 'b'])); }) !== '');
+check('a regular expression longer than ' . Pairs::MAX_PATTERN . ' bytes: refused', \strpos(throws(static function (): void { new Pairs([['/' . \str_repeat('a', Pairs::MAX_PATTERN) . '/', 'x']], true); }), 'longer') !== false);
+check('« p:host » (a persistent connection): refused', \strpos(throws(static function (): void { Database::credentials(['host' => 'p:localhost']); }), 'persistent') !== false);
+check('a password longer than 1024 bytes: refused', throws(static function (): void { Database::credentials(['pass' => \str_repeat('x', 1025)]); }) !== '');
+check('a host that is not text: refused', throws(static function (): void { Database::credentials(['host' => ['x']]); }) !== '');
+$c = Database::credentials(['host' => 'db', 'tlsCa' => '/etc/ssl/ca.pem']);
+check('a CA certificate means TLS', $c['tls'] === true && $c['tlsCa'] === '/etc/ssl/ca.pem');
+$local = static function (array $in): bool {
+    return Database::isLocal(Database::credentials($in));
+};
+check('local: localhost, 127.0.0.1, ::1, a .sock, a Windows pipe', $local([]) && $local(['host' => '127.0.0.1:3307']) && $local(['host' => '[::1]']) && $local(['host' => 'localhost:/var/run/mysqld/mysqld.sock']) && $local(['host' => '.', 'socket' => 'MySQL']));
+check('not local: another host, a socket that is another file, a path in a pipe', !$local(['host' => 'db.example.com']) && !$local(['host' => '10.0.0.5']) && !$local(['host' => 'localhost:/etc/passwd']) && !$local(['host' => 'localhost:/tmp/../etc/x.sock']) && !$local(['host' => '.', 'socket' => '../x']));
+$open = new \ReflectionMethod(WebApp::class, 'open');
+if (\PHP_VERSION_ID < 80100) {
+    $open->setAccessible(true);
+}
+$refused = '';
+try {
+    $open->invoke(new WebApp(__FILE__, false), ['db' => ['host' => 'db.example.com', 'user' => 'u', 'pass' => 'p']]);
+} catch (\Throwable $e) {
+    $refused = $e->getMessage();
+}
+check('the page refuses another machine before connecting, and says how to allow it', \strpos($refused, 'SRDB_ALLOWED_HOSTS') !== false, $refused);
+$cursorIn = new \ReflectionMethod(WebApp::class, 'cursorIn');
+if (\PHP_VERSION_ID < 80100) {
+    $cursorIn->setAccessible(true);
+}
+$cursorOut = new \ReflectionMethod(WebApp::class, 'cursorOut');
+if (\PHP_VERSION_ID < 80100) {
+    $cursorOut->setAccessible(true);
+}
+$binKey = "\x06\x0b\x40\x32\x78\x6c\x71\x8f\x1b\xcb\xe1\x31\xe0\xfc\x53\x74";
+$wire   = \json_decode((string) \json_encode($cursorOut->invoke(null, ['table' => 1, 'key' => [$binKey, '42']]), \JSON_INVALID_UTF8_SUBSTITUTE | \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE), true);
+$back   = $cursorIn->invoke(null, $wire);
+check('WEB-01: a binary key comes back from the page byte for byte', $back['key'] === [$binKey, '42'] && $back['table'] === 1 && \is_string($wire['label']), \json_encode($wire) ?: '');
+check('  a damaged cursor is refused', \strpos(throws(static function () use ($cursorIn): void { $cursorIn->invoke(null, ['table' => 0, 'key' => ['%%%']]); }), 'damaged') !== false);
+check('the page shows PHP\'s major and minor version only', (new WebApp(__FILE__, false))->environment()['php'] === \PHP_MAJOR_VERSION . '.' . \PHP_MINOR_VERSION);
+
+echo "Audit: « Delete this tool » (REL-01)\n";
+$tmp = __DIR__ . '/tmp/delete-' . \getmypid();
+@\mkdir($tmp . '/lib', 0777, true);
+@\mkdir($tmp . '/dist', 0777, true);
+@\mkdir($tmp . '/build', 0777, true);
+$folderIndex = "<?php\n/** DB Search & Replace — by Astral360 */\nrequire __DIR__ . '/lib/autoload.php';\n";
+$bundleHead  = "<?php\n/**\n * DB Search & Replace 0.8.0 — by Astral360\n * Generated by build/build.php from the sources\n */\n\\define('ASTRAL360_SRDB_BUNDLE', true);\n";
+foreach ([
+    'index.php' => $folderIndex, 'sr-cli.php' => "<?php // DB Search & Replace\n", 'README.md' => "# Someone else's site\n",
+    'lib/autoload.php' => "<?php // DB Search & Replace — Astral360\n", 'lib/pairs.class.php' => "<?php // DB Search & Replace\n", 'lib/.htaccess' => "Require all denied\n",
+    'db-search-replace.php' => $bundleHead, 'renamed-copy.php' => $bundleHead, 'dist/db-search-replace.php' => $bundleHead, 'build/db-search-replace.php' => $bundleHead,
+    'other.php' => "<?php // the site's own file\n",
+] as $f => $body) {
+    \file_put_contents($tmp . '/' . $f, $body);
+}
+$del = new \ReflectionMethod(WebApp::class, 'delete');
+if (\PHP_VERSION_ID < 80100) {
+    $del->setAccessible(true);
+}
+\set_error_handler(static function (): bool {
+    return true;
+});
+$out = $del->invoke(new WebApp($tmp . '/index.php', false));
+\restore_error_handler();
+\sort($out['deleted']);
+$left = \array_values(\array_diff((array) @\scandir($tmp), ['.', '..']));
+\sort($left);
+check('from the folder: its files, and every single-file copy beside it, in build/ or in dist/', $out['deleted'] === ['build/db-search-replace.php', 'db-search-replace.php', 'dist/db-search-replace.php', 'index.php', 'lib/.htaccess', 'lib/autoload.php', 'lib/pairs.class.php', 'renamed-copy.php', 'sr-cli.php'], \json_encode($out) ?: '');
+check('  someone else\'s README.md and PHP file stay', $left === ['README.md', 'other.php'], \json_encode($left) ?: '');
+foreach (['README.md', 'other.php'] as $f) {
+    @\unlink($tmp . '/' . $f);
+}
+@\rmdir($tmp);
+@\mkdir($tmp . '/lib', 0777, true);
+foreach (['index.php' => $folderIndex, 'lib/autoload.php' => "<?php // DB Search & Replace\n", 'lib/pairs.class.php' => "<?php // Astral360\n", 'db-search-replace.php' => $bundleHead] as $f => $body) {
+    \file_put_contents($tmp . '/' . $f, $body);
+}
+\set_error_handler(static function (): bool {
+    return true;
+});
+$out = $del->invoke(new WebApp($tmp . '/db-search-replace.php', true));
+\restore_error_handler();
+\sort($out['deleted']);
+check('from the single file: the folder form beside it too', $out['deleted'] === ['db-search-replace.php', 'index.php', 'lib/autoload.php', 'lib/pairs.class.php'] && !\is_dir($tmp . '/lib'), \json_encode($out) ?: '');
+@\rmdir($tmp);
+@\mkdir($tmp . '/build', 0777, true);
+@\mkdir($tmp . '/tests', 0777, true);
+foreach (['build/db-search-replace.php' => $bundleHead, 'build/build.php' => "<?php // DB Search & Replace — the single-file build\n", 'tests/unit.php' => "<?php // DB Search & Replace — tests\n"] as $f => $body) {
+    \file_put_contents($tmp . '/' . $f, $body);
+}
+\set_error_handler(static function (): bool {
+    return true;
+});
+$out = $del->invoke(new WebApp($tmp . '/build/db-search-replace.php', true));
+\restore_error_handler();
+check('from build/ of a git clone: itself only, and the development copy is named', $out['deleted'] === ['db-search-replace.php'] && \is_file($tmp . '/build/build.php') && \count($out['notes']) === 1, \json_encode($out) ?: '');
+foreach (['build/build.php', 'tests/unit.php'] as $f) {
+    @\unlink($tmp . '/' . $f);
+}
+@\rmdir($tmp . '/build');
+@\rmdir($tmp . '/tests');
+@\rmdir($tmp);
+@\rmdir(__DIR__ . '/tmp');
+
+echo "Audit: hosts that disable functions (OPS-01)\n";
+$php = \escapeshellarg(\PHP_BINARY);
+$off = '-d disable_functions=set_time_limit,ignore_user_abort,ini_set';
+$cli = \function_exists('shell_exec') ? (string) \shell_exec($php . ' ' . $off . ' ' . \escapeshellarg(\dirname(__DIR__) . '/sr-cli.php') . ' --version 2>&1') : SearchReplace::VERSION;
+check('the command line runs without set_time_limit()', \strpos($cli, SearchReplace::VERSION) !== false, $cli);
+$probe = __DIR__ . '/ops01-probe-' . \getmypid() . '.php';
+\file_put_contents($probe, '<?php require ' . \var_export(\dirname(__DIR__) . '/lib/autoload.php', true) . '; $_SERVER["REQUEST_METHOD"] = "POST"; (new Astral360\SearchReplace\WebApp(__FILE__, false))->handleAjax();');
+$web = \function_exists('shell_exec') ? (string) \shell_exec($php . ' ' . $off . ' ' . \escapeshellarg($probe) . ' 2>&1') : '{"ok":false}';
+@\unlink($probe);
+check('the page answers without ini_set() (its refusal, in JSON)', \strpos($web, '"ok":false') !== false, $web);
 
 echo "\n" . ($fails === 0 ? "ALL $count CHECKS PASSED" : "$fails OF $count CHECKS FAILED") . ' (PHP ' . \PHP_VERSION . ")\n";
 exit($fails === 0 ? 0 : 1);

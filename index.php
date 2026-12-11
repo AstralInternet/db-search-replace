@@ -18,6 +18,16 @@ declare(strict_types=1);
 use Astral360\SearchReplace\Cli;
 use Astral360\SearchReplace\WebApp;
 
+/*
+ * The database servers this page may reach besides this machine's own
+ * (localhost, 127.0.0.1, ::1, a local socket). Whoever finds the page can use
+ * it, so it reaches no other machine unless named here, separated by commas:
+ *     \define('SRDB_ALLOWED_HOSTS', 'db.example.com, 10.0.0.12');
+ * « * » allows any host (refused on a PHP whose MySQL client has known
+ * flaws). The command line (sr-cli.php) has no such limit.
+ */
+\defined('SRDB_ALLOWED_HOSTS') || \define('SRDB_ALLOWED_HOSTS', '');
+
 if (!\defined('ASTRAL360_SRDB_BUNDLE')) {
     require __DIR__ . '/lib/autoload.php';
 }
@@ -189,6 +199,7 @@ dialog ul { margin: 6px 0; padding-left: 20px; }
 </header>
 
 <div class="banners">
+  <div class="banner error" id="banner-noscript"><strong>This page's script did not start.</strong> A CDN or an optimizer (Cloudflare Rocket Loader, PageSpeed…) may be rewriting it, or the site's own security policy blocks it: turn that off for this folder, or use the command line. Until the script starts, « Delete this tool » does not work either: delete this folder by FTP or the File Manager.</div>
   <div class="banner" id="banner-security"><strong>Delete this tool from the server as soon as you are done.</strong> Anyone who finds this page can try database passwords through it. The « Delete this tool » button removes its files.</div>
   <div class="banner" id="banner-http" hidden>This page is not served over HTTPS: the database password travels in clear text.</div>
   <div class="banner ok" id="banner-deleted" hidden></div>
@@ -207,6 +218,8 @@ dialog ul { margin: 6px 0; padding-left: 20px; }
           <label class="field"><span>Password</span><input type="password" id="db-pass" autocomplete="new-password"></label>
           <label class="field"><span>Driver</span><select id="db-driver"><option value="auto">Automatic</option><option value="mysqli">mysqli</option><option value="pdo">PDO</option></select></label>
         </div>
+        <label class="check"><input type="checkbox" id="db-tls"><span>Encrypt the connection (TLS) <small>— some managed servers require it (Azure, PlanetScale)</small></span></label>
+        <label class="field" id="db-tlsca-field" hidden><span>CA certificate <small>(optional: a .pem file on this server, to verify the database server)</small></span><input type="text" id="db-tlsca" spellcheck="false" autocapitalize="off" placeholder="/etc/ssl/certs/ca-certificates.crt"></label>
         <div class="row">
           <button type="submit" class="btn primary" id="btn-connect">Connect</button>
           <span class="status" id="db-status" role="status"></span>
@@ -238,6 +251,7 @@ dialog ul { margin: 6px 0; padding-left: 20px; }
           <label class="field"><span>New domain</span><input type="text" id="domain-to" placeholder="new.com" spellcheck="false" autocapitalize="off"></label>
         </div>
         <label class="check"><input type="checkbox" id="https" checked><span>Force HTTPS <small>— http:// links become https://</small></span></label>
+        <label class="check"><input type="checkbox" id="subdomains"><span>Include subdomains <small>— https://shop.old.com becomes https://shop.new.com too (a WordPress multisite with subdomains)</small></span></label>
         <div class="radios" role="radiogroup" aria-label="www">
           <label><input type="radio" name="www" value="preserve" checked> Keep www. as it is</label>
           <label><input type="radio" name="www" value="www"> Always www.</label>
@@ -285,7 +299,15 @@ dialog ul { margin: 6px 0; padding-left: 20px; }
     </div>
     <div class="banner" id="interrupted" hidden>
       <p id="interrupted-text"></p>
-      <button type="button" class="btn small" id="btn-resume">Resume</button>
+      <div class="row">
+        <button type="button" class="btn small" id="btn-resume">Resume</button>
+        <button type="button" class="btn small" id="btn-dry-here">Dry run from here</button>
+        <button type="button" class="btn small" id="btn-forget">Forget this run</button>
+      </div>
+    </div>
+    <div class="banner" id="dry-interrupted" hidden>
+      <p id="dry-interrupted-text"></p>
+      <button type="button" class="btn small" id="btn-dry-resume">Resume the dry run</button>
     </div>
   </section>
 
@@ -316,19 +338,24 @@ dialog ul { margin: 6px 0; padding-left: 20px; }
 <script type="application/json" id="srdb-env" nonce="<?php echo $srdbNonce; ?>"><?php
 echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JSON_HEX_QUOT | \JSON_UNESCAPED_SLASHES | \JSON_INVALID_UTF8_SUBSTITUTE);
 ?></script>
-<script nonce="<?php echo $srdbNonce; ?>">
+<script nonce="<?php echo $srdbNonce; ?>" data-cfasync="false" data-pagespeed-no-defer>
 (function () {
   'use strict';
 
   var ENV = JSON.parse(document.getElementById('srdb-env').textContent);
   var SAMPLE_CAP = 50, LIST_CAP = 200, MAX_RETRIES = 3;
 
+  // runDb: the connection the run in progress was started on (a later
+  // « Connect » never moves it). pending: an interrupted REAL run, kept until
+  // it is resumed to the end or forgotten, also in this browser's storage
+  // (without the password) so that a reload or a closed tab does not lose it.
   var state = {
     connected: false, db: null, database: '', tables: [], byName: {}, selected: new Set(),
-    mode: 'text', running: false, stop: false, job: null, cursor: null, report: null,
+    mode: 'text', running: false, busy: false, stop: false, job: null, cursor: null, report: null,
     dryRun: true, idempotent: true, retries: 0, deleted: false, startedAt: 0, endedAt: 0, finished: false,
-    open: new Set()
+    open: new Set(), runDb: null, pending: null
   };
+  var STORE = 'srdb-run:' + location.pathname;
 
   // ---------------------------------------------------------------- helpers
   function $(id) { return document.getElementById(id); }
@@ -489,8 +516,31 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       name: $('db-name').value.trim(),
       user: $('db-user').value,
       pass: $('db-pass').value,
-      driver: $('db-driver').value
+      driver: $('db-driver').value,
+      tls: $('db-tls').checked,
+      tlsCa: $('db-tls').checked ? $('db-tlsca').value.trim() : ''
     };
+  }
+
+  $('db-tls').addEventListener('change', function () { $('db-tlsca-field').hidden = !$('db-tls').checked; });
+
+  // Where a connection goes, for the eye: « database « wp » on db.example.com:3307 ».
+  function target(c) {
+    return 'database « ' + (c.name || '?') + ' » on ' + (c.host || 'localhost') + (c.port ? ':' + c.port : '');
+  }
+
+  // The same server, database and user (the password aside).
+  function sameTarget(a, b) {
+    if (!a || !b) { return false; }
+    var k = function (c) { return [(c.host || 'localhost').toLowerCase(), String(c.port || ''), c.name || '', c.user || ''].join('\n'); };
+    return k(a) === k(b);
+  }
+
+  // A connection without its password, to keep in the browser's storage.
+  function withoutPass(c) {
+    var o = Object.assign({}, c);
+    delete o.pass;
+    return o;
   }
 
   $('db-form').addEventListener('submit', function (e) {
@@ -537,7 +587,8 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       state.db = c;
       state.database = r.database;
       setTables(r.tables);
-      status('db-status', 'Connected with ' + r.driver + ' to ' + r.server + ' — database « ' + r.database + ' », ' + r.tables.length + ' table(s).', 'ok');
+      status('db-status', 'Connected with ' + r.driver + (r.encrypted ? ' (encrypted)' : '') + ' to ' + r.server + ' — database « ' + r.database + ' », ' + r.tables.length + ' table(s).', 'ok');
+      renderPending();
     }, function (err) {
       status('db-status', 'Cannot reach the tool: ' + err.message + '.', 'error');
     }).then(function () {
@@ -595,6 +646,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
         domainTo: $('domain-to').value,
         https: $('https').checked,
         www: www ? www.value : 'preserve',
+        subdomains: $('subdomains').checked,
         keys: $('keys').checked
       };
     }
@@ -614,7 +666,12 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       post('prepare', { job: what() }).then(function (r) {
         if (seq !== variantsSeq) { return; }
         if (!r.ok) { box.replaceChildren(el('span', { class: 'error', text: r.error })); return; }
-        box.replaceChildren(el('ol', null, r.pairs.map(function (pp) { return el('li', null, pp[0] + '  →  ' + pp[1]); })));
+        box.replaceChildren();
+        append(box, [
+          el('ol', null, r.pairs.map(function (pp) { return el('li', null, pp[0] + '  →  ' + pp[1]); })),
+          el('p', { class: 'muted', text: 'Only where the old host ends: « ' + $('domain-from').value.trim() + ' » never changes a longer host that starts like it.' }),
+          (r.notes || []).map(function (n) { return el('p', { class: 'muted', text: n }); })
+        ]);
       }, function (err) {
         if (seq === variantsSeq) { box.replaceChildren(el('span', { class: 'error', text: 'No answer from the server: ' + err.message + '.' })); }
       });
@@ -622,6 +679,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
   }
   ['domain-from', 'domain-to'].forEach(function (id) { $(id).addEventListener('input', showVariants); });
   $('https').addEventListener('change', showVariants);
+  $('subdomains').addEventListener('change', showVariants);
   document.querySelectorAll('input[name="www"]').forEach(function (r) { r.addEventListener('change', showVariants); });
 
   // ---------------------------------------------------------------- 3. tables
@@ -715,11 +773,11 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
 
   // ---------------------------------------------------------------- 4. run
   function updateRunButtons() {
-    var can = state.connected && !state.running && !state.deleted && state.selected.size > 0;
+    var can = state.connected && !state.running && !state.busy && !state.deleted && state.selected.size > 0;
     $('btn-dry').disabled = !can;
     $('btn-run').disabled = !can;
+    renderPending();
   }
-  updateRunButtons();
 
   function lock(on) {
     ['fs-db', 'fs-what', 'fs-tables'].forEach(function (id) { $(id).disabled = on; });
@@ -731,6 +789,10 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
     return state.tables.filter(function (t) { return state.selected.has(t.name) && eligible(t); }).map(function (t) { return t.name; });
   }
 
+  function pageSize() {
+    return Math.max(10, Math.min(10000, parseInt($('page-size').value, 10) || ENV.pageSize));
+  }
+
   $('btn-dry').addEventListener('click', function () { start(true); });
   $('btn-run').addEventListener('click', function () { start(false); });
   $('btn-stop').addEventListener('click', function () {
@@ -738,12 +800,26 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
     $('btn-stop').disabled = true;
     $('progress-text').textContent = 'Stopping after this request…';
   });
-  $('btn-resume').addEventListener('click', function () {
-    $('interrupted').hidden = true;
+  $('btn-resume').addEventListener('click', resumePending);
+  $('btn-dry-here').addEventListener('click', dryRunFromPending);
+  $('btn-forget').addEventListener('click', function () {
+    dialog({
+      title: 'Forget the interrupted run?',
+      body: [p('Its place is lost. Running it again from the beginning applies its changes again to the rows it already changed' + (state.pending && !state.pending.idempotent ? ' — and a replacement that contains its search grows at each run.' : '.'))],
+      buttons: [{ label: 'Cancel', value: false }, { label: 'Forget it', kind: 'danger', value: true }]
+    }).then(function (yes) {
+      if (yes === true) { setPending(null); }
+    });
+  });
+  $('btn-dry-resume').addEventListener('click', function () {
+    $('dry-interrupted').hidden = true;
+    state.job.pageSize = pageSize();
+    state.report.fatal = null;
     loop();
   });
 
   function start(dryRun) {
+    if (state.running || state.busy) { return; }
     if (!state.connected) { toast('Connect to a database first.', 'error'); return; }
     var tables = plan();
     if (!tables.length) { toast('Pick at least one table.', 'error'); return; }
@@ -753,37 +829,48 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       include: $('include-cols').value,
       exclude: $('exclude-cols').value,
       binary: $('binary').checked,
-      pageSize: Math.max(10, Math.min(10000, parseInt($('page-size').value, 10) || ENV.pageSize))
+      pageSize: pageSize()
     });
-    $('btn-dry').disabled = $('btn-run').disabled = true;
-    post('prepare', { job: job }).then(function (prep) {
+    var db = Object.assign({}, state.db);
+    state.busy = true;
+    updateRunButtons();
+    post('prepare', { db: db, job: job }).then(function (prep) {
       if (!prep.ok) { toast(prep.error, 'error'); return null; }
       if (dryRun) { return prep; }
-      return confirmRun(prep, tables).then(function (yes) { return yes ? prep : null; });
+      return confirmRun(prep, tables, db).then(function (yes) { return yes ? prep : null; });
     }, function (err) {
       toast('No answer from the server: ' + err.message + '.', 'error');
       return null;
     }).then(function (prep) {
+      state.busy = false;
       updateRunButtons();
       if (!prep) { return; }
-      state.job = job;
-      state.cursor = null;
-      state.report = emptyReport();
-      state.dryRun = dryRun;
-      state.idempotent = prep.idempotent;
-      state.retries = 0;
-      state.finished = false;
-      state.open = new Set();
-      state.startedAt = Date.now();
-      $('interrupted').hidden = true;
-      renderResults();
-      loop();
+      if (!dryRun) { setPending(null); }
+      begin(job, null, db, prep.idempotent, emptyReport());
     });
   }
 
-  function confirmRun(prep, tables) {
+  // A run (or the rest of one) from cursor, on the connection db.
+  function begin(job, cursor, db, idempotent, report) {
+    state.job = job;
+    state.cursor = cursor;
+    state.runDb = db;
+    state.report = report;
+    state.report.fatal = null;
+    state.dryRun = job.dryRun !== false;
+    state.idempotent = idempotent;
+    state.retries = 0;
+    state.finished = false;
+    state.open = new Set();
+    state.startedAt = Date.now();
+    $('dry-interrupted').hidden = true;
+    renderResults();
+    loop();
+  }
+
+  function confirmRun(prep, tables, db) {
     var body = [
-      p('This writes to database « ' + state.database + ' » on ' + (state.db.host || 'localhost') + ', in ' + tables.length + ' table(s).'),
+      p('This writes to ' + target(db) + ', in ' + tables.length + ' table(s).'),
       el('p', null, el('strong', { text: 'No backup is made.' }), ' Make one first (phpMyAdmin › Export, or mysqldump), and run a dry run to see what changes.'),
       el('ul', null, prep.pairs.slice(0, 8).map(function (pp) { return el('li', null, el('code', { text: pp[0] }), ' → ', el('code', { text: pp[1] === '' ? '(nothing)' : pp[1] })); }),
         prep.pairs.length > 8 ? el('li', { text: '… and ' + (prep.pairs.length - 8) + ' more' }) : null)
@@ -792,6 +879,11 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       body.push(el('p', { class: 'status warn' }, prep.regex
         ? 'With regular expressions, running this twice may change values twice: run it once.'
         : 'A replacement contains its search: running this twice would apply it twice. Run it once.'));
+    }
+    if (state.pending) {
+      body.push(el('p', { class: 'status warn', text: 'An interrupted run on ' + target(state.pending.db) + ' is waiting to be resumed. '
+        + 'This new run starts from the beginning and replaces it: the rows that run already changed are read again'
+        + (state.pending.idempotent ? '.' : ', and its replacements applied to them a second time.') }));
     }
     return dialog({
       title: 'Run for real?',
@@ -818,11 +910,15 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       if (state.stop) {
         return interrupted('Stopped.', false, true);
       }
-      return post('step', { db: state.db, job: state.job, cursor: state.cursor }).then(function (r) {
+      // A real step is kept as « in flight » until its answer comes: if the
+      // page dies meanwhile, the next one knows that step may be written.
+      if (!state.dryRun) { storeRun(true); }
+      return post('step', { db: state.runDb, job: state.job, cursor: state.cursor }).then(function (r) {
         if (!r.ok) { return interrupted(r.error, false); }
         state.retries = 0;
         mergeReport(state.report, r.report);
         state.cursor = r.cursor;
+        if (!state.dryRun) { storeRun(false); }
         renderProgress();
         renderResults();
         if (r.report.fatal) { return interrupted(r.report.fatal, false); }
@@ -851,26 +947,29 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
     });
   }
 
-  function resumeHint() {
-    var t = state.cursor ? state.job.tables[state.cursor.table] : null;
-    return t ? '« Resume » goes on from table « ' + t + ' »' + (state.cursor.key ? ', after key ' + state.cursor.key.join(', ') : '') + '.' : '';
+  function resumeHint(job, cursor) {
+    var t = cursor ? job.tables[cursor.table] : null;
+    return t ? 'It goes on from table « ' + t + ' »' + (cursor.label ? ', after key ' + cursor.label : '') + '.' : '';
   }
 
   // calm: a stop the user asked for (a warning colour, not an error's).
+  // unsure: the answer to a real step was lost: that step may be written.
   function interrupted(text, unsure, calm) {
     state.endedAt = Date.now();
-    var box = $('interrupted');
-    box.className = calm ? 'banner' : 'banner error';
-    var msg = text + ' ' + resumeHint();
-    if (unsure && !state.idempotent) {
-      msg += ' The last request may have been written before the answer was lost; resuming would apply that request\'s changes again to those rows. Check with a dry run first.';
-      $('btn-resume').textContent = 'Resume anyway';
+    if (state.dryRun) {
+      var box = $('dry-interrupted');
+      box.className = calm ? 'banner' : 'banner error';
+      $('dry-interrupted-text').textContent = 'The dry run stopped: ' + text + ' ' + resumeHint(state.job, state.cursor);
+      $('btn-dry-resume').hidden = !state.cursor;
+      box.hidden = false;
+    } else if (state.cursor || unsure) {
+      setPending({
+        job: state.job, cursor: state.cursor, db: state.runDb, idempotent: state.idempotent,
+        report: state.report, unsure: !!unsure, calm: !!calm, message: text, startedAt: state.startedAt
+      });
     } else {
-      $('btn-resume').textContent = 'Resume';
+      setPending(null);
     }
-    $('interrupted-text').textContent = msg;
-    $('btn-resume').hidden = !state.cursor;
-    box.hidden = false;
     renderProgress();
   }
 
@@ -884,6 +983,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       toast('Dry run done: nothing was written.');
       return;
     }
+    setPending(null);
     var tot = totals(state.report);
     return dialog({
       title: 'Done',
@@ -894,6 +994,107 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       buttons: [{ label: 'Later', value: false }, { label: 'Delete it now', kind: 'danger', value: true }]
     }).then(function (yes) { if (yes) { return deleteTool(true); } });
   }
+
+  // ---------------------------------------------------------------- interrupted real run
+  // The connection to resume on: the run's own (with its password, in this
+  // page), or, after a reload, the current one when it reaches the same place.
+  function pendingDb() {
+    var pd = state.pending && state.pending.db;
+    if (!pd) { return null; }
+    if (typeof pd.pass === 'string') { return pd; }
+    return state.connected && sameTarget(state.db, pd) ? Object.assign({}, state.db) : null;
+  }
+
+  function setPending(pending) {
+    state.pending = pending;
+    try {
+      if (pending) {
+        localStorage.setItem(STORE, JSON.stringify({
+          job: pending.job, cursor: pending.cursor, db: withoutPass(pending.db), idempotent: pending.idempotent,
+          inFlight: !!pending.unsure, startedAt: pending.startedAt, report: slimReport(pending.report), message: pending.message
+        }));
+      } else {
+        localStorage.removeItem(STORE);
+      }
+    } catch (e) { /* storage refused (private mode): the page's memory only */ }
+    renderPending();
+  }
+
+  // The real run going on, in this browser's storage (password left out):
+  // before each step « in flight », after its answer with the new place.
+  function storeRun(inFlight) {
+    try {
+      localStorage.setItem(STORE, JSON.stringify({
+        job: state.job, cursor: state.cursor, db: withoutPass(state.runDb), idempotent: state.idempotent,
+        inFlight: inFlight, startedAt: state.startedAt, report: slimReport(state.report)
+      }));
+    } catch (e) { /* see setPending() */ }
+  }
+  function slimReport(rep) {
+    if (!rep) { return emptyReport(); }
+    return { tables: rep.tables, samples: {}, unsafe: rep.unsafe.slice(0, 50), failures: rep.failures.slice(0, 50), warnings: rep.warnings.slice(0, 50), fatal: null };
+  }
+
+  function loadPending() {
+    var s = null;
+    try { s = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { s = null; }
+    if (!s || !s.job || !s.db) { return; }
+    state.pending = {
+      job: s.job, cursor: s.cursor || null, db: s.db, idempotent: !!s.idempotent, report: s.report || emptyReport(),
+      unsure: !!s.inFlight, calm: false, startedAt: s.startedAt || 0, reloaded: true,
+      message: 'This page was reloaded or closed while a real run was going on' + (s.startedAt ? ' (started ' + new Date(s.startedAt).toLocaleString() + ')' : '') + '.'
+    };
+  }
+
+  function renderPending() {
+    var box = $('interrupted'), pd = state.pending;
+    if (!pd || state.deleted) { box.hidden = true; return; }
+    var db = pendingDb();
+    var parts = [pd.message, 'The real run on ' + target(pd.db) + ' was interrupted. ' + resumeHint(pd.job, pd.cursor)];
+    if (pd.unsure && !pd.idempotent) {
+      parts.push('Its last request may have been written before its answer was lost: « Resume anyway » applies at most that request again to its rows; starting over from the beginning would apply everything again. « Dry run from here » shows what is left.');
+    } else if (!pd.idempotent) {
+      parts.push('Do not start it over from the beginning: that would apply its replacements again to every row already changed.');
+    }
+    if (!db) {
+      parts.push('Connect to ' + target(pd.db) + ' with user « ' + (pd.db.user || '') + ' » to resume it.');
+    }
+    box.className = pd.calm ? 'banner' : 'banner error';
+    $('interrupted-text').textContent = parts.filter(Boolean).join(' ');
+    $('btn-resume').textContent = pd.unsure && !pd.idempotent ? 'Resume anyway' : 'Resume';
+    var idle = !state.running && !state.busy;
+    $('btn-resume').disabled = !idle || !db || !pd.cursor;
+    $('btn-dry-here').disabled = !idle || !db || !pd.cursor;
+    $('btn-forget').disabled = !idle;
+    box.hidden = false;
+  }
+
+  function resumePending() {
+    var pd = state.pending, db = pendingDb();
+    if (!pd || !db || state.running || state.busy) { return; }
+    dialog({
+      title: 'Resume the real run?',
+      body: [p('This writes to ' + target(db) + ': ' + resumeHint(pd.job, pd.cursor)), p('Rows per request: ' + pageSize() + '.')],
+      buttons: [{ label: 'Cancel', value: false }, { label: 'Resume and write', kind: 'danger', value: true }]
+    }).then(function (yes) {
+      if (yes !== true) { return; }
+      state.pending = null;
+      renderPending();
+      var job = Object.assign({}, pd.job, { pageSize: pageSize(), dryRun: false });
+      begin(job, pd.cursor, db, pd.idempotent, pd.report || emptyReport());
+      state.startedAt = pd.startedAt || state.startedAt;
+    });
+  }
+
+  // A dry run of what the interrupted run has left: the same job, from its place.
+  function dryRunFromPending() {
+    var pd = state.pending, db = pendingDb();
+    if (!pd || !db || state.running || state.busy) { return; }
+    begin(Object.assign({}, pd.job, { pageSize: pageSize(), dryRun: true }), pd.cursor, db, pd.idempotent, emptyReport());
+  }
+
+  loadPending();
+  updateRunButtons();
 
   // ---------------------------------------------------------------- report
   function emptyReport() { return { tables: {}, samples: {}, unsafe: [], failures: [], warnings: [], fatal: null }; }
@@ -1091,7 +1292,8 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
     var confirmed = asked ? Promise.resolve(true) : dialog({
       title: 'Delete the tool from the server?',
       body: [
-        p('This removes DB Search & Replace\'s files from the server: ' + (ENV.bundle ? 'this file.' : 'this page, sr-cli.php and the lib folder.')),
+        p('This removes DB Search & Replace\'s files from the server: ' + (ENV.bundle ? 'this file' : 'this page, sr-cli.php and the lib folder')
+          + ', and any other copy of the tool beside it (the folder and the single file, one in build/ or dist/).'),
         p('This page stays open, but it will not work any more.')
       ],
       buttons: [{ label: 'Cancel', value: false }, { label: 'Delete it', kind: 'danger', value: true }]
@@ -1102,15 +1304,22 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
         if (!r.ok) { toast(r.error, 'error'); return; }
         state.deleted = true;
         state.connected = false;
+        state.pending = null;
+        state.db = state.runDb = null;
+        $('db-pass').value = '';
+        try { localStorage.removeItem(STORE); } catch (e) { /* nothing kept */ }
         ['fs-db', 'fs-what', 'fs-tables'].forEach(function (id) { $(id).disabled = true; });
         $('delete-tool').disabled = true;
         updateRunButtons();
+        $('dry-interrupted').hidden = true;
         $('banner-security').hidden = true;
         var b = $('banner-deleted');
-        if (r.left && r.left.length) {
+        var notes = (r.notes || []).join(' ');
+        if ((r.left && r.left.length) || notes) {
           b.className = 'banner error';
-          b.textContent = 'Deleted: ' + (r.deleted.join(', ') || 'nothing') + '. Could not delete: ' + r.left.join(', ')
-            + ' — delete them by hand (FTP or the File Manager).';
+          b.textContent = 'Deleted: ' + (r.deleted.join(', ') || 'nothing') + '.'
+            + (r.left && r.left.length ? ' Could not delete: ' + r.left.join(', ') + ' — delete them by hand (FTP or the File Manager).' : '')
+            + (notes ? ' ' + notes : '');
         } else {
           b.className = 'banner ok';
           b.textContent = 'The tool is deleted from the server (' + r.deleted.join(', ') + '). You can close this page.';
@@ -1122,6 +1331,9 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       });
     });
   }
+
+  // Last: the script ran to its end, so the page works.
+  $('banner-noscript').remove();
 })();
 </script>
 </body>

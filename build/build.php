@@ -5,7 +5,10 @@ declare(strict_types=1);
 /**
  * DB Search & Replace — the single-file build.
  *
- *   php build/build.php [output]        (default: dist/db-search-replace.php)
+ *   php build/build.php [output]        (default: build/db-search-replace.php)
+ *
+ * build/db-search-replace.php is kept in the repository, ready to upload: run
+ * this after any change to lib/ or index.php, and commit both.
  *
  * Puts lib/ (in the order of LIB_FILES) and index.php into one PHP file that
  * is both the page and the command line: upload it alone, or run
@@ -20,7 +23,7 @@ declare(strict_types=1);
 $root = \dirname(__DIR__);
 require $root . '/lib/autoload.php';
 
-$out     = $argv[1] ?? $root . '/dist/db-search-replace.php';
+$out     = $argv[1] ?? $root . '/build/db-search-replace.php';
 $version = \Astral360\SearchReplace\SearchReplace::VERSION;
 
 /**
@@ -68,7 +71,15 @@ $parts[] = "<?php\n"
     . "declare(strict_types=1);\n\n"
     . "namespace {\n"
     . "    \\define('ASTRAL360_SRDB', true);\n"
-    . "    \\define('ASTRAL360_SRDB_BUNDLE', true);\n"
+    . "    \\define('ASTRAL360_SRDB_BUNDLE', true);\n\n"
+    . "    /*\n"
+    . "     * The database servers this page may reach besides this machine's own\n"
+    . "     * (localhost, 127.0.0.1, ::1, a local socket). Whoever finds the page can\n"
+    . "     * use it, so it reaches no other machine unless named here, separated by\n"
+    . "     * commas: 'db.example.com, 10.0.0.12'. « * » allows any host (refused on a\n"
+    . "     * PHP whose MySQL client has known flaws). The command line has no limit.\n"
+    . "     */\n"
+    . "    \\define('SRDB_ALLOWED_HOSTS', '');\n"
     . "}\n";
 foreach (\Astral360\SearchReplace\LIB_FILES as $file) {
     $parts[] = "\n// ---- lib/$file\n" . srdb_block($root . '/lib/' . $file);

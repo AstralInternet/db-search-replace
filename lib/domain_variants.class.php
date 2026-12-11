@@ -10,8 +10,14 @@ declare(strict_types=1);
  * order:
  *   https://www.old.com   http://www.old.com   //www.old.com
  *   https://old.com       http://old.com       //old.com
- * The order matters: a longer form goes before the shorter one it contains,
- * or //old.com would eat into https://old.com first.
+ * They are applied in ONE pass (Pairs::domain()): at each place the longest
+ * form wins, a URL written is never read again (old.com → old.com.au gives
+ * old.com.au, never old.com.au.au), and a form only matches where the old
+ * host ends: « old.com » leaves old.com.au, old.community.org and
+ * old.com-shop.net alone. Their JSON-escaped (https:\/\/old.com) and
+ * WordPress block-attribute (xn--…) forms are found as well.
+ * With the subdomains option, https://shop.old.com becomes
+ * https://shop.new.com too.
  *
  * Only the TARGET side changes with the options:
  *   force HTTPS (on by default)  http:// sources become https://
@@ -40,11 +46,18 @@ final class DomainVariants
     /**
      * The pairs for $oldDomain → $newDomain.
      *
+     * The pairs are what a run shows; Pairs::domain() applies them in ONE pass
+     * (a URL it wrote is never read again) and only where the old host ends
+     * (« old.com » never matches « old.com.au » or « old.community.org »).
+     *
+     * @param bool $subdomains rewrite the subdomains of the old domain too
+     *        (https://shop.old.com → https://shop.new.com)
      * @return array{pairs: array<int, array{0: string, 1: string}>, old: string, new: string,
-     *         https: bool, www: string}
-     * @throws \InvalidArgumentException a missing or malformed domain, or nothing to change
+     *         https: bool, www: string, subdomains: bool, hostForWww: string, hostForApex: string,
+     *         httpTarget: string}
+     * @throws \InvalidArgumentException a missing or malformed domain, a path, or nothing to change
      */
-    public static function generate(string $oldDomain, string $newDomain, bool $forceHttps = true, string $wwwMode = self::WWW_PRESERVE): array
+    public static function generate(string $oldDomain, string $newDomain, bool $forceHttps = true, string $wwwMode = self::WWW_PRESERVE, bool $subdomains = false): array
     {
         $old     = self::normalize($oldDomain);
         $new     = self::normalize($newDomain);
@@ -53,8 +66,18 @@ final class DomainVariants
         if ($old === '' || $new === '') {
             throw new \InvalidArgumentException('Enter both the old and the new domain.');
         }
+        foreach ([$oldDomain, $newDomain] as $typed) {
+            if (self::path($typed) !== '') {
+                throw new \InvalidArgumentException('« ' . \trim($typed) . ' » holds a path: the Domain mode changes a host and keeps every path. '
+                    . 'To move a site to another folder (/mysite → /), use the Text mode with the whole URLs, such as « https://old.com/mysite » → « https://new.com ».');
+            }
+        }
         if (!self::plausible($old) || !self::plausible($new)) {
             throw new \InvalidArgumentException('A domain looks malformed: enter a bare host name, such as example.com.');
+        }
+        if ($wwwMode !== self::WWW_FORCE && self::typedWithWww($newDomain)) {
+            throw new \InvalidArgumentException('The new domain was typed with « www. »: pick « Always www. » (--www=www) to put www. on every URL, '
+                . 'or type it without www. to keep each URL\'s own.');
         }
 
         switch ($wwwMode) {
@@ -90,7 +113,33 @@ final class DomainVariants
                 : 'These settings change nothing.');
         }
 
-        return ['pairs' => $pairs, 'old' => $old, 'new' => $new, 'https' => $forceHttps, 'www' => $wwwMode];
+        return [
+            'pairs'       => $pairs,
+            'old'         => $old,
+            'new'         => $new,
+            'https'       => $forceHttps,
+            'www'         => $wwwMode,
+            'subdomains'  => $subdomains,
+            'hostForWww'  => $hostForWww,
+            'hostForApex' => $hostForApex,
+            'httpTarget'  => $http,
+        ];
+    }
+
+    /** The path of a domain as typed (« http://localhost/mysite/ » → « /mysite/ »), '' for none or « / ». */
+    public static function path(string $raw): string
+    {
+        $s    = (string) \preg_replace('#^(https?:)?//#i', '', \trim($raw));
+        $cut  = \strcspn($s, '/?#');
+        $rest = (string) \substr($s, $cut);
+        return $rest === '/' ? '' : $rest;
+    }
+
+    /** True when a domain was typed with « www. » before a host that holds a dot (« www.new.com », not « www.com »). */
+    private static function typedWithWww(string $raw): bool
+    {
+        $s = (string) \preg_replace('#^(https?:)?//#i', '', \trim($raw));
+        return \preg_match('#^www\.[^./?\#]+\.#i', $s) === 1;
     }
 
     /** One of the three www modes; anything else is preserve, the one that changes least. */
@@ -104,9 +153,11 @@ final class DomainVariants
     }
 
     /**
-     * A domain as typed or pasted (« https://www.Old.com/blog ») brought to its
+     * A domain as typed or pasted (« https://www.Old.com/ ») brought to its
      * bare host (« old.com »): no scheme, no www., no path, lower case. A port
-     * stays (« localhost:8080 », a copy made on a workstation).
+     * stays (« localhost:8080 », a copy made on a workstation). « www. » is
+     * only taken off a host that holds another dot: « www.com » stays.
+     * generate() refuses a path (see path()).
      */
     public static function normalize(string $raw): string
     {
@@ -115,7 +166,7 @@ final class DomainVariants
             return '';
         }
         $s = (string) \preg_replace('#^(https?:)?//#i', '', $s);
-        $s = (string) \preg_replace('#^www\.#i', '', $s);
+        $s = (string) \preg_replace('#^www\.(?=[^./?\#]+\.)#i', '', $s);
         $cut = \strcspn($s, '/?#');
         $s   = \substr($s, 0, $cut);
         return \strtolower(\rtrim($s, '.'));

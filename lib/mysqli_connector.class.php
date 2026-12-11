@@ -31,6 +31,9 @@ final class MysqliConnector implements Connector
     /** @var array<string, \mysqli_stmt> by SQL */
     private array $statements = [];
 
+    /** True between begin() and commit() or rollback(). */
+    private bool $inTransaction = false;
+
     private function __construct(\mysqli $conn)
     {
         $this->conn = $conn;
@@ -45,11 +48,17 @@ final class MysqliConnector implements Connector
     /**
      * Connect, in utf8mb4 (utf8 on a server too old for it).
      *
-     * @param array{host: string, port: int, socket: string, user: string, pass: string, name: string} $c
+     * Each answer of the server is awaited $readTimeout seconds at most
+     * (mysqlnd waits a day by default). With tls, the connection is encrypted,
+     * and the server's certificate verified against tlsCa when one is given.
+     * LOAD DATA LOCAL INFILE is switched off once connected, whatever php.ini
+     * says: a server could otherwise ask this PHP for any file it can read.
+     *
+     * @param array{host: string, port: int, socket: string, user: string, pass: string, name: string, tls?: bool, tlsCa?: string} $c
      *        as Database::credentials() returns them
      * @throws DbException with MySQL's own message (« Access denied… »)
      */
-    public static function open(array $c, int $timeout): self
+    public static function open(array $c, int $timeout, int $readTimeout = 3600): self
     {
         \mysqli_report(\MYSQLI_REPORT_OFF);
         $conn = \mysqli_init();
@@ -57,10 +66,22 @@ final class MysqliConnector implements Connector
             throw new DbException('mysqli could not start.');
         }
         $conn->options(\MYSQLI_OPT_CONNECT_TIMEOUT, \max(1, $timeout));
+        if (\defined('MYSQLI_OPT_READ_TIMEOUT')) {
+            $conn->options(\MYSQLI_OPT_READ_TIMEOUT, \max(1, $readTimeout));
+        }
+        $flags = 0;
+        if (!empty($c['tls'])) {
+            $ca = (string) ($c['tlsCa'] ?? '');
+            if ($ca !== '') {
+                $conn->ssl_set(null, null, $ca, null, null);
+            }
+            $flags = \MYSQLI_CLIENT_SSL | ($ca === '' ? \MYSQLI_CLIENT_SSL_DONT_VERIFY_SERVER_CERT : 0);
+        }
 
         // PHP 7.4 wants an int port (null is refused under strict types).
-        $port = $c['port'] > 0 ? $c['port'] : ((int) \ini_get('mysqli.default_port') ?: 3306);
-        $ok   = false;
+        $default = \function_exists('ini_get') ? (int) \ini_get('mysqli.default_port') : 0;
+        $port    = $c['port'] > 0 ? $c['port'] : ($default ?: 3306);
+        $ok      = false;
         try {
             $ok = @$conn->real_connect(
                 $c['host'],
@@ -68,7 +89,8 @@ final class MysqliConnector implements Connector
                 $c['pass'],
                 $c['name'] === '' ? null : $c['name'],
                 $port,
-                $c['socket'] === '' ? null : $c['socket']
+                $c['socket'] === '' ? null : $c['socket'],
+                $flags
             );
         } catch (\Throwable $e) {
             throw new DbException($e->getMessage(), (int) $e->getCode());
@@ -77,8 +99,20 @@ final class MysqliConnector implements Connector
             $error = (string) \mysqli_connect_error();
             throw new DbException($error !== '' ? $error : 'The connection failed.', (int) \mysqli_connect_errno());
         }
-        if (!@$conn->set_charset('utf8mb4')) {
-            @$conn->set_charset('utf8');
+        // After real_connect: set before, php.ini's mysqli.allow_local_infile wins.
+        try {
+            $conn->options(\MYSQLI_OPT_LOCAL_INFILE, 0);
+            if (\defined('MYSQLI_OPT_LOAD_DATA_LOCAL_DIR')) {
+                $conn->options(\constant('MYSQLI_OPT_LOAD_DATA_LOCAL_DIR'), null);
+            }
+        } catch (\Throwable $e) {
+            @$conn->close();
+            throw new DbException('LOAD DATA LOCAL INFILE could not be switched off: ' . $e->getMessage());
+        }
+        if (!@$conn->set_charset('utf8mb4') && !@$conn->set_charset('utf8')) {
+            $error = (string) $conn->error;
+            @$conn->close();
+            throw new DbException('The connection could not be set to utf8mb4' . ($error !== '' ? ': ' . $error : '.'));
         }
         return new self($conn);
     }
@@ -149,6 +183,7 @@ final class MysqliConnector implements Connector
         if (!@$this->conn->begin_transaction()) {
             throw $this->error();
         }
+        $this->inTransaction = true;
     }
 
     public function commit(): void
@@ -156,10 +191,12 @@ final class MysqliConnector implements Connector
         if (!@$this->conn->commit()) {
             throw $this->error();
         }
+        $this->inTransaction = false;
     }
 
     public function rollback(): void
     {
+        $this->inTransaction = false;
         if (!@$this->conn->rollback()) {
             throw $this->error();
         }
@@ -167,6 +204,11 @@ final class MysqliConnector implements Connector
 
     public function close(): void
     {
+        if ($this->inTransaction) {
+            // A page left half done is never committed by a close.
+            @$this->conn->rollback();
+            $this->inTransaction = false;
+        }
         foreach ($this->statements as $stmt) {
             @$stmt->close();
         }

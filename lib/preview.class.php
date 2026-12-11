@@ -56,13 +56,10 @@ final class Preview
         return (string) \substr($s, $begin, $end - $begin);
     }
 
-    /** ISO-8859-1 bytes as UTF-8, for display only. */
+    /** MySQL latin1 (cp1252) bytes as UTF-8, for display only. */
     public static function latin1ToUtf8(string $s): string
     {
-        return (string) \preg_replace_callback('/[\x80-\xFF]/', static function (array $m): string {
-            $b = \ord($m[0]);
-            return \chr(0xC0 | ($b >> 6)) . \chr(0x80 | ($b & 0x3F));
-        }, $s);
+        return Database::cp1252ToUtf8($s);
     }
 
     /** The length of what $a and $b start with in common, in bytes. */

@@ -32,8 +32,9 @@ final class Report
     /** What was left as it was, in words. */
     public const SHAPES = [
         'serialized-unreadable' => 'serialized value that does not read back (cut short, or counted in another character set)',
-        'json-unsafe'           => 'JSON document this PHP cannot write back byte for byte',
-        'regex-error'           => 'the regular expression failed on this value',
+        'json-unsafe'           => 'JSON document this PHP cannot rewrite safely (it cannot write it back byte for byte, or it is nested too deep, or it holds bytes that are not UTF-8)',
+        'key-collision'         => 'rewriting the keys would make two keys of one object or array the same, and an entry would be lost',
+        'regex-error'           => 'the search failed on this value (a regular expression that backtracks too much, or a value that is not UTF-8)',
         'no-key'                => 'the table has neither a primary key nor a NOT NULL unique key: its rows cannot be changed one by one',
         'serialized-key'        => 'a key of a serialized array holds the search: keys are kept unless « Rewrite keys too » is on',
         'serialized'            => 'serialized value (a part nested too deep, or a C: object, holds the search)',

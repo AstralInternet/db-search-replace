@@ -32,12 +32,12 @@ final class Cli
         'host', 'port', 'socket', 'user', 'pass', 'name', 'driver',
         'search', 'replace', 'domain-from', 'domain-to', 'www',
         'tables', 'exclude-tables', 'include-columns', 'exclude-columns',
-        'page-size', 'samples',
+        'page-size', 'samples', 'tls-ca',
     ];
 
     /** Options that take none. */
     private const FLAGS = [
-        'run', 'dry-run', 'regex', 'keys', 'keep-http', 'include-binary', 'list-tables',
+        'run', 'dry-run', 'regex', 'keys', 'keep-http', 'subdomains', 'include-binary', 'list-tables', 'tls',
         'json', 'quiet', 'help', 'version',
     ];
 
@@ -80,7 +80,10 @@ final class Cli
      */
     public static function main(array $argv): int
     {
-        @\set_time_limit(0);
+        // A host may disable it: since PHP 8 a disabled function does not exist.
+        if (\function_exists('set_time_limit')) {
+            @\set_time_limit(0);
+        }
         $cli = new self(\fopen('php://stdout', 'wb'), \fopen('php://stderr', 'wb'), \fopen('php://stdin', 'rb'));
         return $cli->run(\array_slice($argv, 1));
     }
@@ -198,6 +201,7 @@ final class Cli
                     'domainTo'   => (string) ($o['domain-to'] ?? ''),
                     'https'      => !isset($o['keep-http']),
                     'www'        => (string) ($o['www'] ?? DomainVariants::WWW_PRESERVE),
+                    'subdomains' => isset($o['subdomains']),
                     'keys'       => isset($o['keys']),
                 ]
                 : ['mode' => 'text', 'pairs' => $p['pairs'], 'regex' => isset($o['regex']), 'keys' => isset($o['keys'])]);
@@ -218,6 +222,8 @@ final class Cli
                 'user'   => (string) ($o['user'] ?? ''),
                 'pass'   => $pass,
                 'name'   => (string) ($o['name'] ?? ''),
+                'tls'    => isset($o['tls']) || isset($o['tls-ca']),
+                'tlsCa'  => (string) ($o['tls-ca'] ?? ''),
             ], (string) ($o['driver'] ?? 'auto'), 10);
         } catch (DbException $e) {
             $this->warn('Cannot connect: ' . $e->getMessage());
@@ -290,7 +296,7 @@ final class Cli
 
         if (!$quiet) {
             $this->say(SearchReplace::NAME . ' ' . SearchReplace::VERSION . ($dryRun ? ' — DRY RUN: nothing is written (add --run to write)' : ' — RUN: changes are written'));
-            $this->say('Connected with ' . $db->driver() . ' to ' . $db->serverVersion() . ', database ' . $schema->name() . '.');
+            $this->say('Connected with ' . $db->driver() . (Database::encrypted($db) ? ' (encrypted)' : '') . ' to ' . $db->serverVersion() . ', database ' . $schema->name() . '.');
             $this->say(($pairs->isRegex() ? 'Regular expressions' : 'Searches') . ', in this order:');
             foreach ($pairs->pairs() as [$s, $r]) {
                 $this->say('  ' . $s . '  →  ' . ($r === '' ? '(nothing)' : $r));
@@ -399,15 +405,19 @@ Connection
                            prefer the SRDB_PASS environment variable, or the prompt
   -n, --name=DB            the database
       --driver=DRIVER      auto (default: mysqli, else PDO), mysqli or pdo
+      --tls                encrypt the connection (the server's certificate is not verified)
+      --tls-ca=PATH        encrypt it and verify the server's certificate against this CA file
 
 What to replace
   -s, --search=TEXT        a search; each is followed by its --replace, applied in order
   -r, --replace=TEXT       its replacement (--replace= deletes the search)
       --regex              the searches are PCRE patterns with delimiters: /old\.com/i
       --domain-from=HOST   Domain mode: an old domain…
-      --domain-to=HOST     …and the new one, in the six forms of a URL
+      --domain-to=HOST     …and the new one, in the six forms of a URL, only where
+                           the old host ends (old.com never touches old.com.au)
       --keep-http          Domain mode: keep http:// (by default it becomes https://)
       --www=MODE           Domain mode: keep (default), www (always www.) or apex (never www.)
+      --subdomains         Domain mode: https://shop.old.com becomes https://shop.new.com too
       --keys               rewrite the keys of serialized arrays too (by default they are
                            kept, and a key holding a search is listed as left)
 

@@ -13,9 +13,8 @@ declare(strict_types=1);
  * does by default: the values are escaped by the driver, in the connection's
  * character set, and a statement is kept for the length of the connection.
  *
- * Only the generic PDO attributes are used: PHP 8.5 deprecates the PDO::
- * MYSQL_ATTR_* constants (Pdo\Mysql::ATTR_* since 8.4), and none is needed —
- * the character set goes into the DSN.
+ * The character set goes into the DSN. The TLS attributes are read by name,
+ * from Pdo\Mysql::ATTR_* on PHP 8.4+ (8.5 deprecates PDO::MYSQL_ATTR_*).
  */
 
 namespace Astral360\SearchReplace;
@@ -44,14 +43,23 @@ final class PdoConnector implements Connector
     }
 
     /**
-     * Connect, in utf8mb4 (utf8 on a server too old for it).
+     * Connect, in utf8mb4 (utf8 on a server too old for it; Database::
+     * prepareSession() then sends SET NAMES and checks it).
      *
-     * @param array{host: string, port: int, socket: string, user: string, pass: string, name: string} $c
+     * Each answer of the server is awaited $readTimeout seconds at most
+     * (mysqlnd.net_read_timeout, read when the connection opens). With tls, the
+     * connection is encrypted, and the server's certificate verified against
+     * tlsCa when one is given. pdo_mysql never sends a local file unless asked.
+     *
+     * @param array{host: string, port: int, socket: string, user: string, pass: string, name: string, tls?: bool, tlsCa?: string} $c
      *        as Database::credentials() returns them (no « ; » in host, socket or name)
      * @throws DbException with MySQL's own message
      */
-    public static function open(array $c, int $timeout): self
+    public static function open(array $c, int $timeout, int $readTimeout = 3600): self
     {
+        if (\function_exists('ini_set')) {
+            @\ini_set('mysqlnd.net_read_timeout', (string) \max(1, $readTimeout));
+        }
         $dsn = 'mysql:';
         if ($c['socket'] !== '') {
             $dsn .= 'unix_socket=' . $c['socket'];
@@ -68,6 +76,16 @@ final class PdoConnector implements Connector
             \PDO::ATTR_STRINGIFY_FETCHES  => true,
             \PDO::ATTR_TIMEOUT            => \max(1, $timeout),
         ];
+        if (!empty($c['tls'])) {
+            // Any SSL attribute turns TLS on; without a CA, the certificate is not verified.
+            $ca = (string) ($c['tlsCa'] ?? '');
+            if ($ca !== '') {
+                $options[self::mysqlAttr('SSL_CA')] = $ca;
+            } else {
+                $options[self::mysqlAttr('SSL_CIPHER')] = 'HIGH:!aNULL';
+            }
+            $options[self::mysqlAttr('SSL_VERIFY_SERVER_CERT')] = $ca !== '';
+        }
 
         $last = null;
         foreach (['utf8mb4', 'utf8'] as $charset) {
@@ -182,6 +200,17 @@ final class PdoConnector implements Connector
             throw new DbException('The statement could not be prepared.');
         }
         return $this->statements[$sql] = $stmt;
+    }
+
+    /**
+     * A pdo_mysql attribute by its name (« SSL_CA »): Pdo\Mysql::ATTR_SSL_CA
+     * from PHP 8.4, PDO::MYSQL_ATTR_SSL_CA before (deprecated in 8.5).
+     */
+    private static function mysqlAttr(string $name): int
+    {
+        return \defined('Pdo\\Mysql::ATTR_' . $name)
+            ? (int) \constant('Pdo\\Mysql::ATTR_' . $name)
+            : (int) \constant('PDO::MYSQL_ATTR_' . $name);
     }
 
     /**
