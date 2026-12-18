@@ -370,6 +370,17 @@ final class FakeConnector implements Connector
                 $q->expect(')');
                 $q->expectWord('AS');
                 $items[] = ['count', $q->word()];
+            } elseif ($q->peekWord('SHA2')) {
+                $col = $this->sha2($q);
+                $q->expectWord('AS');
+                $items[] = ['sha', $col, $q->word()];
+            } elseif ($q->peekWord('MIN')) {
+                $q->expectWord('MIN');
+                $q->expect('(');
+                $col = $q->convertBinary();
+                $q->expect(')');
+                $q->expectWord('AS');
+                $items[] = ['min', $col, $q->word()];
             } elseif ($q->peekWord('CONVERT')) {
                 $col = $q->convertBinary();
                 $q->expectWord('AS');
@@ -392,12 +403,17 @@ final class FakeConnector implements Connector
         if ($q->acceptWord('WHERE')) {
             $where = $this->parseCondition($q, $t, $params, $pi);
         }
+        $group = null;
+        if ($q->acceptWord('GROUP')) {
+            $q->expectWord('BY');
+            $group = $q->word();
+        }
         $order = [];
         $limit = null;
         if ($q->acceptWord('ORDER')) {
             $q->expectWord('BY');
             do {
-                $order[] = $q->ident();
+                $order[] = $q->peekIdent() ? $q->ident() : $q->word();
             } while ($q->accept(','));
         }
         if ($q->acceptWord('LIMIT')) {
@@ -413,6 +429,9 @@ final class FakeConnector implements Connector
             if ($where === null || $where($row)) {
                 $rows[] = $row;
             }
+        }
+        if ($group !== null) {
+            return $this->grouped($items, $group, $order, $limit, $rows);
         }
         if ($order !== []) {
             usort($rows, function (array $a, array $b) use ($order, $t): int {
@@ -465,6 +484,23 @@ final class FakeConnector implements Connector
 
     private function parseTerm(FakeSql $q, array $t, array $params, int &$pi): callable
     {
+        if ($q->peekWord('SHA2')) {
+            // SHA2(CONVERT(`col` USING binary), 256) > ?
+            $col = $this->sha2($q);
+            $op  = $q->op();
+            $q->expect('?');
+            if (!array_key_exists($pi, $params)) {
+                throw new \LogicException('Not enough parameters');
+            }
+            $p = (string) $params[$pi++];
+            return static function (array $row) use ($col, $op, $p): bool {
+                if ($row[$col] === null) {
+                    return false;
+                }
+                $c = strcmp(hash('sha256', $row[$col]), $p);
+                return $op === '>' ? $c > 0 : ($op === '>=' ? $c >= 0 : ($op === '<' ? $c < 0 : $c === 0));
+            };
+        }
         if ($q->peekWord('CONVERT')) {
             return $this->parseLike($q, $t, $params, $pi);
         }
@@ -546,6 +582,81 @@ final class FakeConnector implements Connector
         };
     }
 
+    /** SHA2(CONVERT(`col` USING binary), 256): the column's name. */
+    private function sha2(FakeSql $q): string
+    {
+        $q->expectWord('SHA2');
+        $q->expect('(');
+        $col = $q->convertBinary();
+        $q->expect(',');
+        $q->number();
+        $q->expect(')');
+        return $col;
+    }
+
+    /**
+     * SELECT SHA2(…) AS h, COUNT(*) AS n, MIN(…) AS v … GROUP BY h ORDER BY h:
+     * the groups of equal values, by their SHA-256 (NULL never in a group).
+     */
+    private function grouped(array $items, string $group, array $order, ?int $limit, array $rows): array
+    {
+        $by = null;
+        foreach ($items as $it) {
+            if ($it[0] === 'sha' && $it[2] === $group) {
+                $by = $it[1];
+            }
+        }
+        if ($by === null || ($order !== [] && $order !== [$group])) {
+            throw new DbException("Unknown column '$group' in 'group statement'", 1054);
+        }
+        $groups = [];
+        foreach ($rows as $row) {
+            if ($row[$by] !== null) {
+                $groups[hash('sha256', $row[$by])][] = $row;
+            }
+        }
+        ksort($groups, SORT_STRING);
+        if ($limit !== null) {
+            $groups = array_slice($groups, 0, $limit, true);
+        }
+        $out = [];
+        foreach ($groups as $h => $members) {
+            $o = [];
+            foreach ($items as $it) {
+                if ($it[0] === 'sha') {
+                    $o[$it[2]] = (string) $h;
+                } elseif ($it[0] === 'count') {
+                    $o[$it[1]] = (string) count($members);
+                } elseif ($it[0] === 'min') {
+                    $values = array_column($members, $it[1]);
+                    sort($values, SORT_STRING);
+                    $o[$it[2]] = $values[0];
+                } else {
+                    $o[$it[2]] = $members[0][$it[1]];
+                }
+            }
+            $out[] = $o;
+        }
+        return $out;
+    }
+
+    /** UNHEX(?): the parameter's bytes (null for a string that is not hex, as MySQL). */
+    private static function unhex(FakeSql $q, array $params, int &$pi): ?string
+    {
+        $q->expectWord('UNHEX');
+        $q->expect('(');
+        $q->expect('?');
+        $q->expect(')');
+        if (!array_key_exists($pi, $params)) {
+            throw new \LogicException('Not enough parameters');
+        }
+        $v = $params[$pi++];
+        if ($v === null || !ctype_xdigit((string) $v) || strlen((string) $v) % 2 !== 0) {
+            return $v === '' ? '' : null;
+        }
+        return (string) hex2bin((string) $v);
+    }
+
     /** @return array{0: ?string, 1: bool} the value, and whether it was CAST to an exact number */
     private function parseParam(FakeSql $q, array $params, int &$pi): array
     {
@@ -586,6 +697,26 @@ final class FakeConnector implements Connector
                 throw new DbException("Unknown column '$col' in 'field list'", 1054);
             }
             $q->expect('=');
+            if ($q->acceptWord('CASE')) {
+                // CASE CONVERT(`col` USING binary) WHEN UNHEX(?) THEN ? | UNHEX(?) … END
+                $on  = $q->convertBinary();
+                $map = [];
+                while ($q->peekWord('WHEN')) {
+                    $q->expectWord('WHEN');
+                    $old = self::unhex($q, $params, $pi);
+                    $q->expectWord('THEN');
+                    if ($q->peekWord('UNHEX')) {
+                        $map[(string) $old] = [self::unhex($q, $params, $pi), true];
+                    } else {
+                        $q->expect('?');
+                        $v                   = $params[$pi++] ?? null;
+                        $map[(string) $old] = [$v === null ? null : (string) $v, false];
+                    }
+                }
+                $q->expectWord('END');
+                $set[$col] = ['case', $on, $map];
+                continue;
+            }
             $hex = false;
             if ($q->acceptWord('UNHEX')) {
                 $q->expect('(');
@@ -603,14 +734,26 @@ final class FakeConnector implements Connector
                     $v = (string) hex2bin((string) $v);
                 }
             }
-            $set[$col] = [$v === null ? null : (string) $v, $hex];
+            $set[$col] = ['value', $v === null ? null : (string) $v, $hex];
         } while ($q->accept(','));
         $q->expectWord('WHERE');
         $conds = [];
         do {
+            if ($q->peekWord('CONVERT')) {
+                $col = $q->convertBinary();
+                $q->expectWord('IN');
+                $q->expect('(');
+                $in = [];
+                do {
+                    $in[(string) self::unhex($q, $params, $pi)] = true;
+                } while ($q->accept(','));
+                $q->expect(')');
+                $conds[] = ['in', $col, $in];
+                continue;
+            }
             $col = $q->ident();
             $q->expect('=');
-            $conds[] = [$col, $this->parseParam($q, $params, $pi)];
+            $conds[] = ['eq', $col, $this->parseParam($q, $params, $pi)];
         } while ($q->acceptWord('AND'));
         $q->end();
         if ($pi !== count($params)) {
@@ -626,7 +769,14 @@ final class FakeConnector implements Connector
         $n = 0;
         foreach ($this->tables[$tname]['rows'] as $i => $row) {
             $match = true;
-            foreach ($conds as [$col, $val]) {
+            foreach ($conds as [$kind, $col, $val]) {
+                if ($kind === 'in') {
+                    if ($row[$col] === null || !isset($val[$row[$col]])) {
+                        $match = false;
+                        break;
+                    }
+                    continue;
+                }
                 if ($this->compare($t, $col, $row[$col], $val[0], $val[1]) !== 0 || $row[$col] === null) {
                     $match = false;
                     break;
@@ -636,7 +786,13 @@ final class FakeConnector implements Connector
                 continue;
             }
             $changed = false;
-            foreach ($set as $col => [$v, $hex]) {
+            foreach ($set as $col => $how) {
+                if ($how[0] === 'case') {
+                    // A row matching no WHEN gets NULL, as in MySQL (none does here: WHERE … IN).
+                    [$v, $hex] = $how[2][(string) $row[$how[1]]] ?? [null, false];
+                } else {
+                    [, $v, $hex] = $how;
+                }
                 $stored = $this->store($tname, $col, $v, $hex);
                 if ($stored !== $row[$col]) {
                     $changed = true;

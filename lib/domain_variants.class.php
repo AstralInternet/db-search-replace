@@ -15,7 +15,7 @@ declare(strict_types=1);
  * old.com.au, never old.com.au.au), and a form only matches where the old
  * host ends: « old.com » leaves old.com.au, old.community.org and
  * old.com-shop.net alone. Their JSON-escaped (https:\/\/old.com) and
- * WordPress block-attribute (xn--…) forms are found as well.
+ * WordPress block-attribute (xn\u002d\u002d…) forms are found as well.
  * With the subdomains option, https://shop.old.com becomes
  * https://shop.new.com too.
  *

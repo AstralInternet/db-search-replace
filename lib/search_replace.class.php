@@ -22,6 +22,7 @@ declare(strict_types=1);
  *
  * A changed row gets an UPDATE of the columns that changed only, never the
  * others; a column of the primary key, or a generated one, is never written.
+ * A table with no key is rewritten value by value (keyless()).
  * A real run commits each page in its own transaction, then counts it: if
  * the connection is lost in a page, that page is rolled back (InnoDB), the
  * report says so, and the cursor still points before it.
@@ -47,6 +48,9 @@ final class SearchReplace
 
     /** Rows per page when none is given. */
     public const DEFAULT_PAGE_SIZE = 500;
+
+    /** The most bytes of old and new values (in hex) one UPDATE of a keyless table carries. */
+    private const VALUE_BATCH_BYTES = 1048576;
 
     private Database $schema;
     private Connector $db;
@@ -195,10 +199,7 @@ final class SearchReplace
 
         /** @var string[] $pk */
         $pk = $info['pk'];
-        if ($key !== null && \count($key) !== \count($pk)) {
-            throw new \InvalidArgumentException('The place to go on from does not fit the key of table « ' . $name . ' ».');
-        }
-        $q      = [Database::class, 'quote'];
+        $q  = [Database::class, 'quote'];
         $pkList = \implode(', ', \array_map($q, $pk));
         $select = [$pkList];
         foreach (\array_keys($pairsFor) as $col) {
@@ -223,7 +224,10 @@ final class SearchReplace
         }
 
         if ($pk === []) {
-            return $this->keyless($name, $filter, $filterParams, $report);
+            return $this->keyless($name, $columns, $pairsFor, $key, $filter, $filterParams, $report, $start, $budget, $progress);
+        }
+        if ($key !== null && \count($key) !== \count($pk)) {
+            throw new \InvalidArgumentException('The place to go on from does not fit the key of table « ' . $name . ' ».');
         }
 
         $base   = 'SELECT ' . \implode(', ', $select) . ' FROM ' . $q($name);
@@ -311,32 +315,278 @@ final class SearchReplace
     }
 
     /**
-     * A table without a key: skipped, as no row can be named to be updated.
-     * With literal searches, the rows holding one are counted (left as they
-     * were) and a warning says so: a table never hides what it holds.
+     * A table without a key, rewritten VALUE BY VALUE. What a value becomes
+     * depends on the value alone, so every row holding exactly a value V in a
+     * column takes the same new value W: UPDATE … SET c = W WHERE c is V,
+     * byte for byte. Duplicate rows all follow; a row the live site changed
+     * meanwhile no longer equals V and is left; the other columns are never
+     * written.
+     *
+     * Columns one after the other, each read in pages of its distinct values
+     * holding a search, in the order of their SHA-256 (GROUP BY, with the
+     * number of rows of each): the cursor is [column, last hash]. A value
+     * written can be met again further on, so only pairs that change nothing
+     * the second time (Pairs::idempotent(): the Domain mode always) run so;
+     * with others, or regular expressions, the table is left and its rows
+     * holding a search are counted (keylessLeft()). The counts of such a
+     * table are per column.
+     *
+     * @param array<string, array<string, mixed>> $columns
+     * @param array<string, Pairs> $pairsFor
+     * @param ?array<int, string> $key [column, last hash], or null: from the start
+     * @param array<int, string> $filterParams
+     * @return array{done: bool, key: ?array<int, string>}
+     */
+    private function keyless(string $name, array $columns, array $pairsFor, ?array $key, string $filter, array $filterParams, Report $report, float $start, float $budget, ?callable $progress): array
+    {
+        $byValue = !$this->pairs->isRegex();
+        foreach ($pairsFor as $colPairs) {
+            $byValue = $byValue && $colPairs->idempotent();
+        }
+        if (!$byValue) {
+            return $this->keylessLeft($name, $filter, $filterParams, $report);
+        }
+
+        $q     = [Database::class, 'quote'];
+        $cols  = \array_map('strval', \array_keys($pairsFor));
+        $index = 0;
+        $after = '';
+        if ($key !== null) {
+            $found = \count($key) === 2 ? \array_search($key[0], $cols, true) : false;
+            if ($found === false || \preg_match('/^(?:[0-9a-f]{64})?$/', (string) $key[1]) !== 1) {
+                throw new \InvalidArgumentException('The place to go on from does not fit table « ' . $name . ' ».');
+            }
+            $index = (int) $found;
+            $after = (string) $key[1];
+        }
+        $report->warn(\sprintf(
+            '%s has neither a primary key nor a NOT NULL unique key: it is rewritten value by value (every row holding the same value takes the same new one), and its counts are per column.',
+            $name
+        ));
+
+        for (; $index < \count($cols); $index++, $after = '') {
+            $col      = $cols[$index];
+            $c        = $columns[$col];
+            $colPairs = $pairsFor[$col];
+            $bin      = 'CONVERT(' . $q($col) . ' USING binary)';
+            $likes    = [];
+            $params   = [];
+            foreach ($colPairs->needles() as $needle) {
+                $likes[]  = $bin . " LIKE ? ESCAPE '!'";
+                $params[] = '%' . \strtr($needle, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+            }
+            if ($likes === []) {
+                continue;
+            }
+            $sql = 'SELECT SHA2(' . $bin . ', 256) AS h, COUNT(*) AS n, MIN(' . $bin . ') AS v FROM ' . $q($name)
+                . ' WHERE (' . \implode(' OR ', $likes) . ') AND SHA2(' . $bin . ', 256) > ?'
+                . ' GROUP BY h ORDER BY h LIMIT ' . $this->pageSize;
+
+            while (true) {
+                try {
+                    $groups = $this->db->select($sql, \array_merge($params, [$after]));
+                } catch (DbException $e) {
+                    return $this->failed($name, $e, [$col, $after], $report);
+                }
+                if ($groups === []) {
+                    break;
+                }
+                // SHA2() is NULL on a server built without it: every value would
+                // fall in one group. A page that does not move on is never read twice.
+                $last = (string) ($groups[\count($groups) - 1]['h'] ?? '');
+                if (\preg_match('/^[0-9a-f]{64}$/', $last) !== 1 || \strcmp($last, $after) <= 0) {
+                    $report->fatal(\sprintf(
+                        'Table « %s » has no key, and MySQL could not order the values of « %s » by their SHA-256 (SHA2() %s): the run stopped there rather than rewrite them blindly.',
+                        $name,
+                        $col,
+                        $last === '' ? 'gave nothing' : 'did not move on'
+                    ));
+                    return ['done' => false, 'key' => [$col, $after]];
+                }
+
+                $page    = $report->blank();
+                $changes = [];
+                foreach ($groups as $g) {
+                    $value = (string) ($g['v'] ?? '');
+                    $rows  = (int) ($g['n'] ?? 0);
+                    if ($value === '' || $rows < 1) {
+                        continue;
+                    }
+                    $label = 'no key, ' . $rows . ' row' . ($rows > 1 ? 's' : '');
+                    $page->count($name, 'read', $rows);
+                    $r = ValueReplacer::replaceIn($value, $colPairs, $c['mode'] === 'bytes' ? (string) $c['charset'] : '');
+                    if ($r['unsafe']) {
+                        $page->unsafe($name, $col, $label, $r['shape']);
+                    }
+                    if (!$r['modified']) {
+                        continue;
+                    }
+                    $limit  = (int) ($c['limit'] ?? 0);
+                    $length = $limit > 0 ? Database::length($r['value'], $c) : null;
+                    if ($length !== null && $length > $limit) {
+                        $page->failure($name, $label, 1406, \sprintf(
+                            'the new value of « %s » is %d %s long; the column takes %d. Left as it was.',
+                            $col,
+                            $length,
+                            $c['limitUnit'] === 'chars' ? 'characters' : 'bytes',
+                            $limit
+                        ));
+                        continue;
+                    }
+                    [$before, $now] = $this->preview->pair($value, $r['value'], (string) $c['charset']);
+                    $page->sample($name, $col, $label, $r['shape'], $before, $now);
+                    $changes[] = [$value, $r['value'], $rows, $label];
+                }
+
+                if ($this->dryRun) {
+                    foreach ($changes as $change) {
+                        $page->count($name, 'changed', $change[2]);
+                    }
+                } elseif ($changes !== []) {
+                    try {
+                        $this->db->begin();
+                        $this->writeValues($name, $col, $c, $changes, $page);
+                        $this->db->commit();
+                    } catch (DbException $e) {
+                        try {
+                            $this->db->rollback();
+                        } catch (\Throwable $ignored) {
+                            // The connection is gone: MySQL rolls the page back itself.
+                        }
+                        $report->fatal(\sprintf(
+                            'MySQL stopped the run on table « %s » (error %d: %s). The page in progress was rolled back: the values before it are changed, the others are not.',
+                            $name,
+                            $e->errno(),
+                            $e->getMessage()
+                        ));
+                        return ['done' => false, 'key' => [$col, $after]];
+                    }
+                }
+                $report->merge($page);
+                $after = $last;
+                if ($progress !== null) {
+                    $progress($name, (array) $report->tableStats($name));
+                }
+                if (\count($groups) < $this->pageSize) {
+                    break;
+                }
+                if ($budget > 0 && \microtime(true) - $start >= $budget) {
+                    return ['done' => false, 'key' => [$col, $after]];
+                }
+            }
+            if ($budget > 0 && $index + 1 < \count($cols) && \microtime(true) - $start >= $budget) {
+                return ['done' => false, 'key' => [$cols[$index + 1], '']];
+            }
+        }
+
+        $report->finish($name);
+        return ['done' => true, 'key' => null];
+    }
+
+    /**
+     * Write a page of a keyless table's values, VALUE_BATCH_BYTES of them at
+     * a time in one UPDATE (one scan of a table that has no index); a batch
+     * MySQL refuses is written again value by value, to say which.
+     *
+     * @param array<string, mixed> $c
+     * @param array<int, array{0: string, 1: string, 2: int, 3: string}> $changes [old, new, rows, label]
+     * @throws DbException when the connection cannot go on
+     */
+    private function writeValues(string $table, string $col, array $c, array $changes, Report $page): void
+    {
+        $batches = [];
+        $batch   = [];
+        $bytes   = 0;
+        foreach ($changes as $change) {
+            $size = 2 * (\strlen($change[0]) + \strlen($change[1]));
+            if ($batch !== [] && $bytes + $size > self::VALUE_BATCH_BYTES) {
+                $batches[] = $batch;
+                $batch     = [];
+                $bytes     = 0;
+            }
+            $batch[] = $change;
+            $bytes  += $size;
+        }
+        $batches[] = $batch;
+
+        foreach ($batches as $batch) {
+            try {
+                $page->count($table, 'changed', $this->updateValues($table, $col, $c, $batch));
+                continue;
+            } catch (DbException $e) {
+                if ($e->isFatal()) {
+                    throw $e;
+                }
+                if (\count($batch) === 1) {
+                    $page->failure($table, $batch[0][3], $e->errno(), $e->getMessage());
+                    continue;
+                }
+            }
+            foreach ($batch as $change) {
+                try {
+                    $page->count($table, 'changed', $this->updateValues($table, $col, $c, [$change]));
+                } catch (DbException $e) {
+                    if ($e->isFatal()) {
+                        throw $e;
+                    }
+                    $page->failure($table, $change[3], $e->errno(), $e->getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * UPDATE table SET col = CASE col WHEN old THEN new … END WHERE col IN
+     * (old, …), the old values compared byte for byte; the rows changed.
+     *
+     * @param array<string, mixed> $c
+     * @param array<int, array{0: string, 1: string, 2: int, 3: string}> $batch
+     */
+    private function updateValues(string $table, string $col, array $c, array $batch): int
+    {
+        $bin    = 'CONVERT(' . Database::quote($col) . ' USING binary)';
+        $bytes  = $c['mode'] === 'bytes';
+        $when   = [];
+        $in     = [];
+        $params = [];
+        $olds   = [];
+        foreach ($batch as $change) {
+            $when[]   = 'WHEN UNHEX(?) THEN ' . ($bytes ? 'UNHEX(?)' : '?');
+            $params[] = \bin2hex($change[0]);
+            $params[] = $bytes ? \bin2hex($change[1]) : $change[1];
+            $in[]     = 'UNHEX(?)';
+            $olds[]   = \bin2hex($change[0]);
+        }
+        return $this->db->execute(
+            'UPDATE ' . Database::quote($table) . ' SET ' . Database::quote($col) . ' = CASE ' . $bin . ' ' . \implode(' ', $when) . ' END'
+            . ' WHERE ' . $bin . ' IN (' . \implode(', ', $in) . ')',
+            \array_merge($params, $olds)
+        );
+    }
+
+    /**
+     * A table without a key that cannot be rewritten value by value (a
+     * replacement holds its search, or regular expressions): left. Its rows
+     * holding a search are counted (all its rows with regular expressions),
+     * and a warning says so: a table never hides what it holds.
      *
      * @param array<int, string> $filterParams
      * @return array{done: bool, key: ?array<int, string>}
      */
-    private function keyless(string $name, string $filter, array $filterParams, Report $report): array
+    private function keylessLeft(string $name, string $filter, array $filterParams, Report $report): array
     {
         $report->skip($name, 'no_primary_key');
-        if ($filter === '') {
-            return ['done' => true, 'key' => null];
-        }
         try {
-            $rows = $this->db->select('SELECT COUNT(*) AS n FROM ' . Database::quote($name) . ' WHERE ' . $filter, $filterParams);
+            $rows = $this->db->select('SELECT COUNT(*) AS n FROM ' . Database::quote($name) . ($filter !== '' ? ' WHERE ' . $filter : ''), $filter !== '' ? $filterParams : []);
         } catch (DbException $e) {
             return $this->failed($name, $e, null, $report);
         }
         $n = (int) ($rows[0]['n'] ?? 0);
         if ($n > 0) {
             $report->unsafeRows($name, $n);
-            $report->warn(\sprintf(
-                '%s has neither a primary key nor a NOT NULL unique key: %d row(s) hold a search and were left as they were. Add a primary key to it, or change them by hand.',
-                $name,
-                $n
-            ));
+            $report->warn($this->pairs->isRegex()
+                ? \sprintf('%s has neither a primary key nor a NOT NULL unique key: with regular expressions its %d row(s) were not read (a pattern may match again what it wrote, so it is not rewritten value by value). Add a primary key to it, or use plain searches.', $name, $n)
+                : \sprintf('%s has neither a primary key nor a NOT NULL unique key, and a replacement contains its search (a value rewritten value by value could be changed twice): %d row(s) hold a search and were left as they were. Add a primary key to it, or change them by hand.', $name, $n));
         }
         return ['done' => true, 'key' => null];
     }

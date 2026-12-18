@@ -14,15 +14,15 @@ declare(strict_types=1);
  * Literal pairs (the default) are applied in every form their text takes in
  * a database:
  *   raw              https://old.com
- *   JSON-escaped     https:\/\/old.com and café for café (json_encode(),
+ *   JSON-escaped     https:\/\/old.com and caf\u00e9 for café (json_encode(),
  *                    WordPress), with or without the slashes and the non-ASCII
  *                    escaped
  *   block attribute  the JSON of a WordPress block comment, where « -- », « < »,
- *                    « > », « & » and « \" » are written --, <, >,
- *                    & and " (serialize_block_attributes())
+ *                    « > », « & » and « \" » are written \u002d\u002d, \u003c, \u003e,
+ *                    \u0026 and \u0022 (serialize_block_attributes())
  * The pass reads JSON escapes whole: a search never starts inside one
  * (« /blog » never matches the « /blog » of « \/blog », « 2019 » never the
- * « 2019 » of « ’ »). In a JSON document, the replacement is written in
+ * « 2019 » of « \u2019 »). In a JSON document, the replacement is written in
  * the document's own escaping (applyJsonText()).
  *
  * A value mayMatch() when any form, or the form a JSON text nested in another

@@ -369,13 +369,17 @@ group('SearchReplace: pages, a non-idempotent pair, slices and the cursor', stat
 
 group('SearchReplace: keys', static function (): void {
     $db = fixture();
-    [$r] = runOn($db, domainPairs(), ['log_nokey', 'nullable_uniq'], ['dryRun' => false]);
-    check('no key: nothing written', updatesOf($db) === []);
+    [$r] = runOn($db, new Pairs([['old.com', 'old.com.br']]), ['log_nokey', 'nullable_uniq'], ['dryRun' => false]);
+    check('no key, a replacement holding its search: nothing written', updatesOf($db) === []);
     $s = $r->tableStats('log_nokey');
     check('  the rows holding a search are counted, listed once, and said', $s['skipped'] === 'no_primary_key' && $s['unsafe'] === 2 && \count(\array_filter($r->toArray()['warnings'], static function (string $w): bool {
         return \strpos($w, 'log_nokey') === 0;
     })) === 1, j($r->toArray()));
     check('a nullable unique key is no key', $r->tableStats('nullable_uniq')['skipped'] === 'no_primary_key' && $db->rows('nullable_uniq')[1]['value'] === 'http://old.com/x');
+    $db = fixture();
+    runOn($db, domainPairs(), ['log_nokey', 'nullable_uniq'], ['dryRun' => false]);
+    check('no key, the Domain mode: rewritten value by value', \array_column($db->rows('log_nokey'), 'msg') === ['https://new.com/1', 'none', 'https://new.com/2']
+        && \array_column($db->rows('nullable_uniq'), 'value') === ['https://new.com/n', 'https://new.com/x'], j([$db->rows('log_nokey'), $db->rows('nullable_uniq')]));
     $db = fixture();
     runOn($db, domainPairs(), ['ninja'], ['dryRun' => false, 'pageSize' => 1]);
     $v = \array_column($db->rows('ninja'), 'value');
@@ -977,6 +981,80 @@ group('Audit: the session\'s character set (DATA-12)', static function (): void 
     check('utf8 from a server too old for utf8mb4: accepted', throwsE(static function () use ($session): void {
         Database::prepareSession($session('pdo', 'latin1', false));
     }) === '');
+});
+
+group('A table without a key, value by value', static function (): void {
+    $make = static function (): FakeConnector {
+        return new FakeConnector('wp', ['nokey' => [
+            'columns' => [
+                'msg'   => ['type' => 'text'],
+                'lat'   => ['type' => 'text', 'charset' => 'latin1'],
+                'short' => ['type' => 'varchar', 'maxChars' => 20],
+                'other' => ['type' => 'text'],
+            ],
+            'rows' => [
+                ['msg' => 'see https://old.com/a', 'lat' => "caf\xE9 https://old.com", 'short' => 'https://old.com/a', 'other' => 'https://old.com/o'],
+                ['msg' => 'see https://old.com/a', 'lat' => 'none', 'short' => 'none', 'other' => 'https://old.com/o'],
+                ['msg' => 'see https://old.com/a', 'lat' => 'none', 'short' => 'none', 'other' => 'none'],
+                ['msg' => 'https://old.com/b', 'lat' => 'none', 'short' => 'none', 'other' => 'none'],
+                ['msg' => 'https://old.com.au/kept', 'lat' => 'none', 'short' => 'none', 'other' => 'none'],
+                ['msg' => 'none', 'lat' => 'a:1:{i:0;s:21:"' . "caf\xE9" . ' https://old.com";}', 'short' => 'none', 'other' => 'none'],
+            ],
+        ]]);
+    };
+    $long = Pairs::fromInput(['mode' => 'domain', 'domainFrom' => 'old.com', 'domainTo' => 'a-much-longer-domain.example']);
+    $opts = ['exclude' => 'nokey.other'];
+
+    $db = $make();
+    [$r] = runOn($db, $long, ['nokey'], $opts);
+    $s = $r->tableStats('nokey');
+    check('dry run: every row holding a value counted, nothing written', updatesOf($db) === [] && $s['read'] === 8 && $s['changed'] === 6 && $s['failed'] === 1 && $s['skipped'] === null, j($s));
+    check('  the sample says how many rows hold the value', (bool) \array_filter($r->toArray()['samples']->nokey ?? [], static function (array $x): bool {
+        return $x['key'] === 'no key, 3 rows';
+    }), j($r->toArray()['samples']));
+
+    // A real run, one value per page, the cursor through the page's transport.
+    $db  = $make();
+    $out = new \ReflectionMethod(WebApp::class, 'cursorOut');
+    $in  = new \ReflectionMethod(WebApp::class, 'cursorIn');
+    if (\PHP_VERSION_ID < 80100) {
+        $out->setAccessible(true);
+        $in->setAccessible(true);
+    }
+    $cursor = null;
+    $steps  = 0;
+    $total  = new Report(50);
+    do {
+        [, $next] = runOn($db, $long, ['nokey'], $opts + ['dryRun' => false, 'pageSize' => 1], $cursor, 1e-9, $total);
+        $wire   = \json_decode((string) \json_encode($out->invoke(null, $next), \JSON_INVALID_UTF8_SUBSTITUTE | \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE), true);
+        $cursor = $wire === null ? null : $in->invoke(null, $wire);
+    } while ($cursor !== null && ++$steps < 50);
+    $rows = $db->rows('nokey');
+    check('every row holding a value changed, duplicates too; a longer host left', \array_column($rows, 'msg') === [
+        'see https://a-much-longer-domain.example/a', 'see https://a-much-longer-domain.example/a', 'see https://a-much-longer-domain.example/a',
+        'https://a-much-longer-domain.example/b', 'https://old.com.au/kept', 'none',
+    ], j(\array_column($rows, 'msg')));
+    check('  latin1: its own bytes, a serialized length counted in UTF-8 as its application does', $rows[0]['lat'] === "caf\xE9 https://a-much-longer-domain.example"
+        && $rows[5]['lat'] === 'a:1:{i:0;s:42:"' . "caf\xE9" . ' https://a-much-longer-domain.example";}', \bin2hex((string) $rows[5]['lat']));
+    check('  too long for its column: refused, left, listed', $rows[0]['short'] === 'https://old.com/a' && $total->totals()['failed'] === 1, j($total->toArray()['failures']));
+    check('  an excluded column never written', \array_column($rows, 'other') === ['https://old.com/o', 'https://old.com/o', 'none', 'none', 'none', 'none']);
+    check('  in about one step per value', $steps >= 5 && $steps < 12, (string) $steps);
+    check('  real counts: the rows MySQL changed', $total->totals()['changed'] === 6, j($total->totals()));
+
+    // A batch MySQL refuses: written again value by value, the refused one said.
+    $db = $make();
+    $db->failWhen = static function (string $sql, array $params): ?DbException {
+        return \strpos($sql, 'UPDATE') === 0 && \in_array(\bin2hex('https://old.com/b'), $params, true) ? new DbException('Incorrect string value', 1366) : null;
+    };
+    [$r] = runOn($db, domainPairs(), ['nokey'], $opts + ['dryRun' => false]);
+    $msg = \array_column($db->rows('nokey'), 'msg');
+    check('a refused value is listed; the others of its batch are written', $msg[0] === 'see https://new.com/a' && $msg[3] === 'https://old.com/b' && $r->totals()['failed'] === 1 && $r->fatalError() === null, j([$msg, $r->toArray()['failures']]));
+
+    // Regular expressions: left, every row counted.
+    $db = $make();
+    [$r] = runOn($db, new Pairs([['#https?://old\.com#', 'https://new.com']], true), ['nokey'], ['dryRun' => false]);
+    check('regular expressions: left, its rows counted, said', updatesOf($db) === [] && $r->tableStats('nokey')['skipped'] === 'no_primary_key' && $r->totals()['unsafe'] === 6
+        && (bool) \preg_grep('/regular expressions/', $r->toArray()['warnings']), j($r->toArray()['warnings']));
 });
 
 echo "\n" . ($fails === 0 ? "ALL $count CHECKS PASSED" : "$fails OF $count CHECKS FAILED") . ' (PHP ' . \PHP_VERSION . ")\n";

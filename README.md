@@ -4,7 +4,7 @@ Search and replace in a MySQL or MariaDB database — **serialized PHP and JSON 
 
 **[Documentation](https://docs.astral360.com/db-sr/en/)** · **[Official site](https://astral360.com/db-search-replace/)** · [Releases](https://github.com/AstralInternet/db-search-replace/releases)
 
-> **Delete it from the server when you are done.** Anyone who finds the page can try database passwords through it. The page has a **Delete this tool** button, and offers it again after each real run.
+> **Delete it from the server when you are done.** Anyone who finds the page can try database passwords through it. The page has a **Delete this tool** button (also in the result of each real run), and the browser asks before you leave the page while the tool is still there.
 
 ## What it does
 
@@ -15,7 +15,7 @@ Search and replace in a MySQL or MariaDB database — **serialized PHP and JSON 
 - **Dry run first.** A dry run reads everything and shows what would change (before and after, side by side), and writes nothing. The command line is a dry run unless `--run` is given.
 - **Domain mode.** Type the old and new domain; the six forms a URL takes in a database (`https://www.`, `http://www.`, `//www.`, `https://`, `http://`, `//`) are replaced in one pass, **only where the old host ends** (`old.com` never touches `old.com.au` or `old.community.org`, and `old.com` → `old.com.au` gives `old.com.au` once, even run twice), with options to force HTTPS, to add or remove `www.`, and to include subdomains (`https://shop.old.com` → `https://shop.new.com`). On a WordPress multisite, the bare domain in `wp_blogs.domain` and `wp_site.domain` follows too.
 - **Regular expressions** (PCRE, with `$1` in replacements), applied to decoded strings only.
-- **Any table, any size.** Tables are read in pages by their primary key — or, when a table has none, by a `NOT NULL` unique key — so memory stays flat on millions of rows. Only the rows holding a search are read (an exact SQL filter), and only the columns that changed are written.
+- **Any table, any size.** Tables are read in pages by their primary key — or, when a table has none, by a `NOT NULL` unique key; a table with neither is rewritten value by value — so memory stays flat on millions of rows. Only the rows holding a search are read (an exact SQL filter), and only the columns that changed are written.
 - **No silent truncation.** A new value too long for its column is refused and listed — already in the dry run — instead of being cut short by MySQL (the session runs in strict mode). The row's other columns still go.
 - **Other character sets.** A `latin1` (or other non-UTF-8) column is read and written as its own bytes, so serialized lengths stay right; it takes the plain ASCII searches. A `latin1` value whose lengths an application counted in UTF-8 (written through a UTF-8 connection) is read as that application reads it. The connection is checked to be `utf8mb4`, so no emoji ever becomes `?`.
 - **No time limit problem.** The page works in slices of a few seconds over AJAX, so `max_execution_time` never stops a run; **Stop** and **Resume** work at any time, and an interrupted real run survives a reload or a closed tab (kept in the browser, without the password): reconnect, then **Resume** it or first **Dry run from here**.
@@ -72,7 +72,7 @@ The report lists every value that holds a search but was not changed (details in
 | JSON document this PHP cannot rewrite safely | rewriting it would change more than the search, or it is nested deeper than PHP reads |
 | rewriting the keys would make two keys the same | an entry would be lost (`http://` and `https://` keys of one URL, with Force HTTPS) |
 | a key of a serialized array holds the search | keys are kept by default, as a program looks them up; tick **Rewrite keys too** (`--keys`) to change them |
-| neither a primary key nor a NOT NULL unique key | such a table cannot be changed row by row; the rows holding a search are counted |
+| neither a primary key nor a NOT NULL unique key | such a table is rewritten value by value (every row holding the same value takes the same new one); only when a replacement holds its search, or with regular expressions, is it left and its rows counted |
 | too long for the column | the new value does not fit; it is refused, never cut short |
 
 ## Security

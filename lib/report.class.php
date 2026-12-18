@@ -23,7 +23,7 @@ final class Report
     /** Why a table was skipped, in words. */
     public const REASONS = [
         'not_found'      => 'not found in this database',
-        'no_primary_key' => 'neither a primary key nor a NOT NULL unique key: its rows cannot be named one by one, so it is never changed',
+        'no_primary_key' => 'neither a primary key nor a NOT NULL unique key, and searches that could change a value twice (a replacement holds its search, or regular expressions): left as it was',
         'no_columns'     => 'no text column to search',
         'no_pairs'       => 'its columns cannot take these searches (another character set)',
         'read_error'     => 'MySQL refused to read it',
@@ -35,7 +35,7 @@ final class Report
         'json-unsafe'           => 'JSON document this PHP cannot rewrite safely (it cannot write it back byte for byte, or it is nested too deep, or it holds bytes that are not UTF-8)',
         'key-collision'         => 'rewriting the keys would make two keys of one object or array the same, and an entry would be lost',
         'regex-error'           => 'the search failed on this value (a regular expression that backtracks too much, or a value that is not UTF-8)',
-        'no-key'                => 'the table has neither a primary key nor a NOT NULL unique key: its rows cannot be changed one by one',
+        'no-key'                => 'the table has neither a primary key nor a NOT NULL unique key, and these searches could change a value twice: left as it was',
         'serialized-key'        => 'a key of a serialized array holds the search: keys are kept unless « Rewrite keys too » is on',
         'serialized'            => 'serialized value (a part nested too deep, or a C: object, holds the search)',
         'json'                  => 'JSON document (a part nested too deep holds the search)',

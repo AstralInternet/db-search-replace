@@ -305,6 +305,10 @@ dialog ul { margin: 6px 0; padding-left: 20px; }
         <button type="button" class="btn small" id="btn-forget">Forget this run</button>
       </div>
     </div>
+    <div class="banner ok" id="run-done" hidden>
+      <p id="run-done-text"></p>
+      <button type="button" class="btn small ghost-danger" id="btn-done-delete">Delete this tool</button>
+    </div>
     <div class="banner" id="dry-interrupted" hidden>
       <p id="dry-interrupted-text"></p>
       <button type="button" class="btn small" id="btn-dry-resume">Resume the dry run</button>
@@ -502,6 +506,9 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
     $('btn-connect').disabled = true;
   }
 
+  // Leaving the page (another page, a reload, closing the tab) while the tool
+  // is still on the server: the browser asks first. It shows its own words
+  // only: a page may not word that question, nor act on its answer.
   window.addEventListener('beforeunload', function (e) {
     if (state.deleted) { return; }
     e.preventDefault();
@@ -729,7 +736,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       if (!textColumns(t).length) {
         badges.push(el('span', { class: 'badge', text: 'no text column' }));
       } else if (!t.pk.length) {
-        badges.push(el('span', { class: 'badge warn', title: ENV.reasons.no_primary_key, text: 'no key: rows holding a search are counted, never changed' }));
+        badges.push(el('span', { class: 'badge warn', title: 'Neither a primary key nor a NOT NULL unique key: rewritten value by value (every row holding the same value takes the same new one). With a replacement that holds its search, or regular expressions, it is left and its rows counted.', text: 'no key: rewritten value by value' }));
       } else if (t.keyName && t.keyName !== 'PRIMARY') {
         badges.push(el('span', { class: 'badge', title: 'No primary key: this NOT NULL unique key names its rows.', text: 'keyed by unique « ' + t.keyName + ' »' }));
       }
@@ -864,6 +871,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
     state.open = new Set();
     state.startedAt = Date.now();
     $('dry-interrupted').hidden = true;
+    $('run-done').hidden = true;
     renderResults();
     loop();
   }
@@ -984,15 +992,12 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
       return;
     }
     setPending(null);
+    // No dialog here: another run may follow. The page reminds the user when
+    // they leave it (beforeunload), and this banner keeps the button at hand.
     var tot = totals(state.report);
-    return dialog({
-      title: 'Done',
-      body: [
-        p(fmt(tot.changed) + ' row(s) changed' + (tot.failed ? ', ' + fmt(tot.failed) + ' refused by MySQL' : '') + '.'),
-        p('Delete DB Search & Replace from the server now? Anyone who finds it can try database passwords through it.')
-      ],
-      buttons: [{ label: 'Later', value: false }, { label: 'Delete it now', kind: 'danger', value: true }]
-    }).then(function (yes) { if (yes) { return deleteTool(true); } });
+    $('run-done-text').textContent = 'Done: ' + fmt(tot.changed) + ' row(s) changed' + (tot.failed ? ', ' + fmt(tot.failed) + ' refused by MySQL' : '')
+      + '. When your work is finished, delete DB Search & Replace from the server: anyone who finds it can try database passwords through it.';
+    $('run-done').hidden = false;
   }
 
   // ---------------------------------------------------------------- interrupted real run
@@ -1286,6 +1291,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
 
   // ---------------------------------------------------------------- delete
   $('delete-tool').addEventListener('click', function () { deleteTool(false); });
+  $('btn-done-delete').addEventListener('click', function () { deleteTool(false); });
 
   function deleteTool(asked) {
     if (state.deleted || state.running) { return Promise.resolve(); }
@@ -1312,6 +1318,7 @@ echo \json_encode($srdbEnv, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JS
         $('delete-tool').disabled = true;
         updateRunButtons();
         $('dry-interrupted').hidden = true;
+        $('run-done').hidden = true;
         $('banner-security').hidden = true;
         var b = $('banner-deleted');
         var notes = (r.notes || []).join(' ');
